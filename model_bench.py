@@ -1,0 +1,3230 @@
+# -*- coding: utf-8 -*-
+"""
+模型测速工具（支持 Sub2API / NVIDIA Build Key 网关）
+- 同步模型、勾选模型、批量测试、结果排序、导出 CSV
+GUI: tkinter (标准库) + urllib (标准库)，打包体积小，无需额外依赖
+"""
+import os
+import sys
+import csv
+import json
+import time
+import threading
+import queue
+import statistics
+import urllib.request
+import urllib.error
+import urllib.parse
+import http.client
+import ssl
+import socket
+import random
+import shutil
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
+
+try:
+    import ctypes
+except Exception:
+    ctypes = None
+
+# --------------------------------------------------------------------------- #
+# i18n
+#
+# 界面文字统一走 _T("中文原文")，按当前语言返回对应文案。
+# 翻译表放在同目录的 i18n_en.json，可直接编辑，不用改代码。
+# 首次启动弹语言选择，选择结果存进 config.json。
+# --------------------------------------------------------------------------- #
+# 翻译表目录：打包后是 EXE 同目录，源码运行时是脚本同目录
+I18N_DIR = (os.path.dirname(os.path.abspath(sys.executable))
+            if getattr(sys, "frozen", False)
+            else os.path.dirname(os.path.abspath(__file__)))
+_LANG = "zh"            # 当前语言
+_TRANSLATIONS = {}      # {lang: {zh_text: lang_text}}
+
+
+def _load_i18n():
+    """载入翻译表。找不到 json 时中文模式仍可用（原文即中文）。"""
+    global _TRANSLATIONS
+    _TRANSLATIONS = {"zh": {}, "en": {}}
+    for lang in ("zh", "en"):
+        path = os.path.join(I18N_DIR, "i18n_%s.json" % lang)
+        try:
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    _TRANSLATIONS[lang] = data
+        except Exception:
+            pass
+
+
+def set_lang(lang):
+    """切换语言：zh / en"""
+    global _LANG
+    _LANG = lang if lang in ("zh", "en") else "zh"
+    return _LANG
+
+
+def get_lang():
+    return _LANG
+
+
+def tr(text):
+    """翻译：输入中文原文，返回当前语言的文案。"""
+    if not text:
+        return text
+    if _LANG == "zh":
+        return text
+    table = _TRANSLATIONS.get("en") or {}
+    return table.get(text, text)
+
+
+def _T(text):
+    """tr() 的短别名，方便在代码里大量使用。"""
+    return tr(text)
+
+
+_load_i18n()
+
+
+def choose_language(parent=None):
+    """首次启动时的语言选择对话框。返回 "zh" / "en" / None(取消)。"""
+    dlg = tk.Toplevel(parent)
+    dlg.title("Language / \u8bed\u8a00")
+    dlg.resizable(False, False)
+    dlg.transient(parent)
+
+    result = {"lang": None}
+
+    body = ttk.Frame(dlg, padding=22)
+    body.pack(fill="both", expand=True)
+
+    ttk.Label(body, text="\u9009\u62e9\u8bed\u8a00  /  Choose your language",
+              font=("Microsoft YaHei UI", 12, "bold")).pack(pady=(0, 16))
+
+    def pick(lang):
+        result["lang"] = lang
+        dlg.destroy()
+
+    btns = ttk.Frame(body)
+    btns.pack(pady=6)
+    ttk.Button(btns, text="\u7b80\u4f53\u4e2d\u6587", width=16,
+               command=lambda: pick("zh")).pack(side="left", padx=8)
+    ttk.Button(btns, text="English", width=16,
+               command=lambda: pick("en")).pack(side="left", padx=8)
+
+    ttk.Label(body, text="\u53ef\u4ee5\u4ee5\u540e\u5728 config.json \u91cc\u4fee\u6539",
+              foreground="#888", font=("Microsoft YaHei UI", 9)).pack(pady=(10, 0))
+
+    dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+    dlg.bind("<Escape>", lambda e: dlg.destroy())
+    dlg.bind("<Return>", lambda e: pick("zh"))
+
+    # 居中
+    try:
+        dlg.update_idletasks()
+        w = dlg.winfo_reqwidth()
+        h = dlg.winfo_reqheight()
+        if parent is not None:
+            px, py = parent.winfo_rootx(), parent.winfo_rooty()
+            pw, ph = parent.winfo_width(), parent.winfo_height()
+        else:
+            px, py, pw, ph = 0, 0, 0, 0
+        x = px + (pw - w) // 2
+        y = py + (ph - h) // 2
+        sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
+        x = max(0, min(x, sw - w))
+        y = max(0, min(y, sh - h))
+        dlg.geometry("%dx%d+%d+%d" % (w, h, x, y))
+    except Exception:
+        pass
+
+    dlg.grab_set()
+    dlg.wait_window()
+    return result["lang"]
+
+APP_NAME = "\u6a21\u578b\u6d4b\u901f\u5de5\u5177"          # 模型测速工具
+APP_NAME_EN = "Model Bench"
+
+
+class HttpStatusError(Exception):
+    """HTTP 非 2xx 状态（http.client 不会自动抛异常，需要自己处理）"""
+
+    def __init__(self, status, reason, body=""):
+        self.status = status
+        self.reason = reason
+        self.body = body
+        super().__init__("HTTP %s %s" % (status, reason))
+
+    def read(self):
+        return self.body.encode("utf-8", "replace")
+
+
+def _find_socket(obj):
+    """从各种 HTTP 对象里挖出底层 socket（urllib response / http.client connection）"""
+    candidates = [
+        ("sock",),                     # http.client.HTTPConnection.sock
+        ("fp", "raw", "_sock"),        # urllib response
+        ("fp", "_sock"),
+        ("_sock",),
+        ("fp", "raw"),
+        ("fp",),
+    ]
+    for path in candidates:
+        cur = obj
+        try:
+            for part in path:
+                cur = getattr(cur, part)
+            if cur is not None and hasattr(cur, "shutdown"):
+                return cur
+        except Exception:
+            continue
+    return None
+
+
+class RequestRegistry:
+    """跟踪进行中的 HTTP 响应，用于「停止」时立刻掐断连接。
+
+    不这么做的话，点停止后每个在途请求都要跑完或等到超时（可能上百秒），
+    因为 ThreadPoolExecutor 退出时会 shutdown(wait=True)。
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._items = set()
+
+    def add(self, item):
+        if item is None:
+            return
+        with self._lock:
+            self._items.add(item)
+
+    def discard(self, item):
+        with self._lock:
+            self._items.discard(item)
+
+    def close_all(self):
+        """关闭所有在途连接，返回被关闭的数量"""
+        with self._lock:
+            items = list(self._items)
+            self._items.clear()
+        n = 0
+        for it in items:
+            try:
+                # 先 shutdown(SHUT_RDWR) 才能唤醒阻塞中的 recv
+                sock = _find_socket(it)
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except Exception:
+                        pass
+                try:
+                    it.close()
+                except Exception:
+                    pass
+                n += 1
+            except Exception:
+                pass
+        return n
+
+    def count(self):
+        with self._lock:
+            return len(self._items)
+
+
+# 全局注册表：chat_once 用它登记在途连接
+ACTIVE_REQUESTS = RequestRegistry()
+
+
+def _app_dir():
+    """配置文件所在目录：打包后为 EXE 同目录；源码运行时为脚本同目录。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+CONFIG_DIR = _app_dir()
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+
+# 并发上限：超过这个数就排队，避免把 UI 拖死。
+#
+# 实测（100 并发、3000 请求、150ms 模拟延迟）：
+#   线程  8 -> 用时 58.2s，UI 最大延迟 0.79s
+#   线程 16 -> 用时 29.4s，UI 最大延迟 0.39s
+#   线程 24 -> 用时 19.7s，UI 最大延迟 0.20s
+#   线程 32 -> 用时 15.0s，UI 最大延迟 0.26s   <- 最快且不卡，取这个值
+#   线程 64 -> UI 最大延迟 2.0s（界面明显卡顿）
+#   线程100 -> 真实 API 下 UI 冻结 26 秒
+#
+# 原因：Python 的 GIL。线程越多，主线程越难抢到 GIL，界面就被饿死。
+# 注意：这不是 Treeview 慢 —— 实测插入 2000 行只要 0.03 秒。
+#
+# 现在压测跑在独立子进程里，主进程只负责画界面，
+# 所以并发上限放宽到 100 —— 由用户自己定，但不超过 100。
+MAX_CONCURRENCY = 100
+
+# 明细表格最多显示多少行（内存里仍保留全部记录用于汇总统计）
+#
+# 实测：Tk 绘制 Treeview 的开销随行数增长，5000 行时一次 update()
+# 可能要 0.3 秒以上；2000 行时几乎无感。
+# 这里取 2000 行作为显示上限，超出的记录仍完整保存在内存里，
+# 汇总统计和 CSV 导出都包含全部数据。
+MAX_DISPLAY_ROWS = 1000
+
+CHECK_ON = "☑"
+CHECK_OFF = "☐"
+
+
+# --------------------------------------------------------------------------- #
+# 核心逻辑（可独立测试）
+# --------------------------------------------------------------------------- #
+def normalize_base(url: str, auto_v1: bool) -> str:
+    url = (url or "").strip().rstrip("/")
+    if not url:
+        raise ValueError(_T("请填写 Sub2API 地址"))
+    if auto_v1 and not url.endswith("/v1"):
+        url += "/v1"
+    return url
+
+
+# --------------------------------------------------------------------------- #
+# 代理支持
+#
+# 全部请求（同步模型 / 压测）都走这里配置的代理，方便抓包排查。
+# 格式：http://172.31.0.1:8080  （也支持 https:// 和 socks5://）
+# 留空 = 不走代理。
+# --------------------------------------------------------------------------- #
+PROXY_URL = ""            # 全局代理地址（模块级，子进程也读这个值）
+PROXY_ENABLED = False     # 是否启用
+IGNORE_SSL = False        # 是否忽略 SSL 证书校验错误（抓包用中间人代理时需要）
+
+
+def set_proxy(proxy_url, ignore_ssl=None):
+    """设置全局代理。proxy_url 为空表示关闭代理。
+
+    ignore_ssl=True 时不校验服务器证书（抓包代理/自签证书场景）。
+    """
+    global PROXY_URL, PROXY_ENABLED, IGNORE_SSL
+    proxy_url = (proxy_url or "").strip()
+    PROXY_URL = proxy_url
+    PROXY_ENABLED = bool(proxy_url)
+    if ignore_ssl is not None:
+        IGNORE_SSL = bool(ignore_ssl)
+    return PROXY_ENABLED
+
+
+def set_ignore_ssl(flag):
+    global IGNORE_SSL
+    IGNORE_SSL = bool(flag)
+    return IGNORE_SSL
+
+
+def _ssl_context():
+    """构造 SSL context。
+
+    - IGNORE_SSL=True 时不校验证书（抓包代理/自签证书场景）
+    - 强制 ALPN 只协商 http/1.1：
+      抓包代理（Burp/mitmproxy 等）默认会用 HTTP/2 和上游通信，
+      而 Python 的 http.client 只支持 HTTP/1.1，会报
+      "UnknownProtocol: HTTP/2"。把 ALPN 限制成 http/1.1 即可。
+    """
+    ctx = ssl.create_default_context()
+    try:
+        ctx.set_alpn_protocols(["http/1.1"])
+    except Exception:
+        pass
+    if IGNORE_SSL:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def get_proxy():
+    return PROXY_URL if PROXY_ENABLED else ""
+
+
+def _proxy_opener():
+    """返回一个走代理的 urllib opener（未启用代理时返回 None）。"""
+    if not (PROXY_ENABLED and PROXY_URL):
+        return None
+    proxy = PROXY_URL
+    if "://" not in proxy:
+        proxy = "http://" + proxy
+    handlers = [urllib.request.ProxyHandler({"http": proxy, "https": proxy})]
+    if IGNORE_SSL:
+        # 抓包代理/自签证书时不做证书校验
+        handlers.append(urllib.request.HTTPSHandler(context=_ssl_context()))
+    opener = urllib.request.build_opener(*handlers)
+    return opener
+
+
+def _connect_via_proxy(url, body, headers, timeout):
+    """通过 HTTP 代理建立连接（返回 http.client 连接对象）。
+
+    HTTPS 目标用 http.client 原生的 CONNECT 隧道支持：
+    HTTPSConnection(代理) + set_tunnel(目标) —— 由 http.client 自己完成
+    CONNECT 握手和后续的 TLS 协商，状态机不会错乱。
+
+    （早先的写法是手工 wrap_socket 替换 conn.sock，那会绕过 http.client
+      的状态机，导致 TLS 握手超时或明文/密文混发。）
+    """
+    parts = urllib.parse.urlsplit(url)
+    target_host = parts.hostname
+    target_port = parts.port or (443 if parts.scheme == "https" else 80)
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+
+    pparts = urllib.parse.urlsplit(PROXY_URL if "://" in PROXY_URL
+                                   else "http://" + PROXY_URL)
+    proxy_host = pparts.hostname
+    proxy_port = pparts.port or (443 if pparts.scheme == "https" else 80)
+
+    if parts.scheme == "https":
+        # HTTPS over proxy：手工做 CONNECT 隧道。
+        #
+        # 不用 http.client 的 set_tunnel()：它要求 CONNECT 响应严格是
+        # HTTP/1.1 且解析方式很挑，抓包代理返回的响应头会让它误判成
+        # "UnknownProtocol: HTTP/2"。这里自己发 CONNECT、自己读响应，
+        # 再把 socket 交给 http.client 用，最稳。
+        raw_sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+        raw_sock.settimeout(timeout)
+        try:
+            connect_req = (
+                "CONNECT %s:%d HTTP/1.1\r\n"
+                "Host: %s:%d\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "\r\n" % (target_host, target_port, target_host, target_port)
+            )
+            raw_sock.sendall(connect_req.encode("latin-1"))
+            # 读 CONNECT 响应头（到 \r\n\r\n 为止）
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = raw_sock.recv(4096)
+                if not chunk:
+                    raise RuntimeError(_T("代理 CONNECT 时连接被关闭"))
+                head += chunk
+            status_line = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+            if " 200 " not in status_line:
+                raise RuntimeError(_T("代理 CONNECT 失败: %s") % status_line)
+        except Exception:
+            try:
+                raw_sock.close()
+            except Exception:
+                pass
+            raise
+
+        # 在隧道里做 TLS 握手
+        try:
+            ctx = _ssl_context()
+            tls_sock = ctx.wrap_socket(raw_sock, server_hostname=target_host)
+        except Exception:
+            try:
+                raw_sock.close()
+            except Exception:
+                pass
+            raise
+
+        # 交给 http.client 继续用（它只需要一个已连接的 socket）
+        conn = http.client.HTTPSConnection(target_host, target_port, timeout=timeout,
+                                           context=ctx)
+        conn.sock = tls_sock
+        ACTIVE_REQUESTS.add(conn)
+        try:
+            conn.request("POST", path, body=body, headers=headers)
+        except Exception:
+            ACTIVE_REQUESTS.discard(conn)
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+        return conn
+
+    # HTTP over proxy：请求行用绝对 URI
+    conn = http.client.HTTPConnection(proxy_host, proxy_port, timeout=timeout)
+    conn.connect()
+    ACTIVE_REQUESTS.add(conn)
+    absolute = "http://%s:%d%s" % (target_host, target_port, path)
+    try:
+        h = dict(headers)
+        h["Host"] = "%s:%d" % (target_host, target_port)
+        conn.request("POST", absolute, body=body, headers=h)
+    except Exception:
+        ACTIVE_REQUESTS.discard(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
+    return conn
+
+
+# --------------------------------------------------------------------------- #
+# HTTP/2 支持
+#
+# 抓包代理（Burp 等）对流式响应会用 HTTP/2 转发给上游，返回的响应首行是
+# "HTTP/2 200"，而 Python 的 http.client 只认 HTTP/1.1，会抛
+# UnknownProtocol: HTTP/2。
+#
+# 这里用纯 Python 的 h2 库补上 HTTP/2 的支持：如果响应是 h2，就用 h2
+# 解析帧并把 DATA 帧的内容当 SSE 数据读出来。
+# --------------------------------------------------------------------------- #
+H2_AVAILABLE = False
+try:
+    import h2.connection
+    import h2.events
+    H2_AVAILABLE = True
+except Exception:
+    H2_AVAILABLE = False
+
+
+class _H2Response(object):
+    """极简 HTTP/2 响应读取器，接口和 http.client 的响应类似。"""
+
+    def __init__(self, conn, sock, h2_conn):
+        self._conn = conn
+        self._sock = sock
+        self._h2 = h2_conn
+        self.status = 0
+        self.reason = ""
+        self.headers = {}
+        self._buf = b""
+        self._done = False
+
+    def read(self, amt=None):
+        """读取响应体（会阻塞直到收到 DATA 帧或流结束）"""
+        while not self._done:
+            try:
+                data = self._sock.recv(65536)
+            except Exception:
+                self._done = True
+                break
+            if not data:
+                self._done = True
+                break
+            for event in self._h2.receive_data(data):
+                if isinstance(event, h2.events.ResponseReceived):
+                    headers = getattr(event, "headers", None)
+                    if headers is not None:
+                        self.status = int(getattr(event, "status_code", 0) or 0)
+                        self.reason = ""
+                        self.headers = {k.decode("latin-1"): v.decode("latin-1")
+                                        for k, v in headers}
+                elif isinstance(event, h2.events.DataReceived):
+                    self._buf += event.data
+                    self._h2.acknowledge_received_data(
+                        event.flow_controlled_length, event.stream_id)
+                elif isinstance(event, h2.events.StreamEnded):
+                    self._done = True
+                elif isinstance(event, h2.events.StreamReset):
+                    self._done = True
+                elif isinstance(event, h2.events.ConnectionTerminated):
+                    self._done = True
+            if amt is None:
+                # 读全部
+                if self._done:
+                    break
+                if self._buf:
+                    out = self._buf
+                    self._buf = b""
+                    return out
+        out = self._buf
+        self._buf = b""
+        return out
+
+    def readline(self):
+        """按行读（http.client 的接口，SSE 需要）"""
+        while b"\n" not in self._buf:
+            chunk = self.read(4096)
+            if not chunk:
+                if self._buf:
+                    out = self._buf
+                    self._buf = b""
+                    return out
+                return b""
+            self._buf += chunk
+        idx = self._buf.find(b"\n")
+        line = self._buf[:idx + 1]
+        self._buf = self._buf[idx + 1:]
+        return line
+
+    def close(self):
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+
+class _AdaptiveConn(object):
+    """自适应连接：先按 HTTP/1.1 发，检测到响应是 HTTP/2 就改用 h2 重发。
+
+    抓包代理（Burp 等）对流式响应会用 HTTP/2 转发，返回首行是 "HTTP/2 200"，
+    http.client 会直接抛 UnknownProtocol: HTTP/2。这里做一次探测重试。
+    """
+
+    def __init__(self, url, body, headers, timeout):
+        self.url = url
+        self.body = body
+        self.headers = headers
+        self.timeout = timeout
+        self._resp = None
+        self._h2_resp = None
+        self._raw = None
+
+    def _build_http1(self):
+        """按 HTTP/1.1 建连并发请求，返回原始连接"""
+        if PROXY_ENABLED and PROXY_URL:
+            return _connect_via_proxy(self.url, self.body, self.headers, self.timeout)
+        parts = urllib.parse.urlsplit(self.url)
+        host = parts.hostname
+        port = parts.port
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        if parts.scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=self.timeout,
+                                               context=_ssl_context())
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=self.timeout)
+        conn.connect()
+        ACTIVE_REQUESTS.add(conn)
+        try:
+            conn.request("POST", path, body=self.body, headers=self.headers)
+        except Exception:
+            ACTIVE_REQUESTS.discard(conn)
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+        return conn
+
+    def getresponse(self):
+        if self._resp is not None:
+            return self._resp
+        if self._h2_resp is not None:
+            return self._h2_resp
+
+        conn = self._build_http1()
+        self._raw = conn
+        try:
+            resp = conn.getresponse()
+        except Exception as e:
+            # http.client 遇到 HTTP/2 首行会抛 UnknownProtocol
+            if "HTTP/2" in str(e) or "UnknownProtocol" in str(e):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                ACTIVE_REQUESTS.discard(conn)
+                if H2_AVAILABLE:
+                    self._h2_resp = _h2_request(self.url, self.body,
+                                                self.headers, self.timeout)
+                    return self._h2_resp
+            raise
+
+        # 有些实现不抛异常，但首行是 HTTP/2
+        try:
+            version = getattr(resp, "version", 11)
+            if version == 20:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                ACTIVE_REQUESTS.discard(conn)
+                if H2_AVAILABLE:
+                    self._h2_resp = _h2_request(self.url, self.body,
+                                                self.headers, self.timeout)
+                    return self._h2_resp
+        except Exception:
+            pass
+
+        self._resp = resp
+        return resp
+
+    def close(self):
+        try:
+            if self._raw is not None:
+                ACTIVE_REQUESTS.discard(self._raw)
+                self._raw.close()
+        except Exception:
+            pass
+        try:
+            if self._h2_resp is not None:
+                self._h2_resp.close()
+        except Exception:
+            pass
+
+
+def _h2_request(url, body, headers, timeout):
+    """用 HTTP/2 发一次请求（走代理隧道），返回 _H2Response。
+
+    流程：CONNECT 隧道 -> TLS 握手(ALPN=h2) -> h2 发送请求 -> 读帧。
+    """
+    import socket as _socket
+
+    parts = urllib.parse.urlsplit(url)
+    target_host = parts.hostname
+    target_port = parts.port or 443
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+
+    pparts = urllib.parse.urlsplit(PROXY_URL if "://" in PROXY_URL
+                                   else "http://" + PROXY_URL)
+    proxy_host = pparts.hostname
+    proxy_port = pparts.port or (443 if pparts.scheme == "https" else 80)
+
+    raw_sock = _socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+    raw_sock.settimeout(timeout)
+    try:
+        raw_sock.sendall((
+            "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n"
+            % (target_host, target_port, target_host, target_port)).encode("latin-1"))
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = raw_sock.recv(4096)
+            if not chunk:
+                raise RuntimeError(_T("代理 CONNECT 时连接被关闭"))
+            head += chunk
+        if b" 200 " not in head.split(b"\r\n", 1)[0]:
+            raise RuntimeError(_T("代理 CONNECT 失败: %s")
+                               % head.split(b"\r\n", 1)[0].decode("latin-1", "replace"))
+    except Exception:
+        try:
+            raw_sock.close()
+        except Exception:
+            pass
+        raise
+
+    try:
+        ctx = _ssl_context()
+        try:
+            ctx.set_alpn_protocols(["h2", "http/1.1"])
+        except Exception:
+            pass
+        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=target_host)
+    except Exception:
+        try:
+            raw_sock.close()
+        except Exception:
+            pass
+        raise
+
+    try:
+        h2_conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=True))
+        h2_conn.initiate_connection()
+        tls_sock.sendall(h2_conn.data_to_send())
+
+        # HTTP/2 要求：伪头(:method/:scheme/:authority/:path)必须排在最前，
+        # 之后才是普通头。顺序错了 h2 库会报
+        # "Received pseudo-header field out of sequence"。
+        hdrs = [
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", ("%s:%d" % (target_host, target_port)).encode("latin-1")),
+            (b":path", path.encode("latin-1")),
+        ]
+        for k, v in headers.items():
+            lk = k.lower()
+            if lk.startswith(":"):
+                continue
+            hdrs.append((lk.encode("latin-1"), str(v).encode("latin-1")))
+        hdrs.append((b"content-length", str(len(body)).encode("latin-1")))
+        # 注意：同一个请求的 headers 和 data 必须用同一个 stream id。
+        # get_next_available_stream_id() 每调一次会返回一个新 id，
+        # 所以这里只取一次，后面复用。
+        stream_id = h2_conn.get_next_available_stream_id()
+        h2_conn.send_headers(stream_id, hdrs, end_stream=not body)
+        if body:
+            h2_conn.send_data(stream_id, body, end_stream=True)
+        tls_sock.sendall(h2_conn.data_to_send())
+    except Exception:
+        try:
+            tls_sock.close()
+        except Exception:
+            pass
+        raise
+
+    resp = _H2Response(None, tls_sock, h2_conn)
+    return resp
+
+
+def _sanitize_text(s):
+    """清洗文本，去掉不能编码成 UTF-8 的字符（代理字符 surrogates 等）。
+
+    为什么需要：提示词如果含有代理字符（surrogate，U+D800 到 U+DFFF），
+    json.dumps 能序列化出来，但服务端收到后无法解码成合法 UTF-8，
+    会直接返回 500。提前清洗可以避免这种"莫名其妙全失败"。
+    """
+    if not s:
+        return s
+    try:
+        s.encode("utf-8")
+        return s                      # 本来就能编码，不用动
+    except UnicodeEncodeError:
+        pass
+    try:
+        # 丢掉代理字符（surrogate），再尝试编码
+        cleaned = "".join(ch for ch in s if not (0xD800 <= ord(ch) <= 0xDFFF))
+        cleaned.encode("utf-8")
+        return cleaned
+    except Exception:
+        # 还是不行就彻底退回 ASCII 安全内容
+        try:
+            return s.encode("utf-8", "replace").decode("utf-8")
+        except Exception:
+            return ""
+
+
+def _auth_headers(api_key: str, stream: bool = False) -> dict:
+    h = {"Content-Type": "application/json"}
+    key = (api_key or "").strip()
+    if key:
+        h["Authorization"] = "Bearer " + key
+    if stream:
+        h["Accept"] = "text/event-stream"
+    return h
+
+
+def http_request(url, api_key, method="GET", payload=None, timeout=30, stream=False):
+    """返回 (status_code, body_bytes_or_text, headers)"""
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=_auth_headers(api_key, stream), method=method)
+    opener = _proxy_opener()
+    if opener is not None:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read()
+            return resp.status, raw, dict(resp.headers)
+    if IGNORE_SSL:
+        # 不走代理但需要忽略证书错误
+        ssl_opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=_ssl_context()))
+        with ssl_opener.open(req, timeout=timeout) as resp:
+            raw = resp.read()
+            return resp.status, raw, dict(resp.headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+        return resp.status, raw, dict(resp.headers)
+
+
+def fetch_models(base_url, api_key, models_path="/models", timeout=30):
+    """同步模型列表 -> list[str]"""
+    url = base_url.rstrip("/") + "/" + models_path.lstrip("/")
+    status, raw, _ = http_request(url, api_key, "GET", timeout=timeout)
+    text = raw.decode("utf-8", "replace")
+    try:
+        obj = json.loads(text)
+    except Exception:
+        raise RuntimeError(_T("模型接口返回的不是 JSON (HTTP %s): %s") % (status, text[:300]))
+    models = []
+    if isinstance(obj, dict):
+        data = obj.get("data")
+        if data is None:
+            data = obj.get("models") or obj.get("list") or []
+        for item in data:
+            if isinstance(item, str):
+                models.append(item)
+            elif isinstance(item, dict):
+                mid = item.get("id") or item.get("name") or item.get("model")
+                if mid:
+                    models.append(str(mid))
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, str):
+                models.append(item)
+            elif isinstance(item, dict):
+                mid = item.get("id") or item.get("name")
+                if mid:
+                    models.append(str(mid))
+    # 去重保序
+    seen = set()
+    out = []
+    for m in models:
+        if m not in seen:
+            seen.add(m)
+            out.append(m)
+    return out
+
+
+# 内置默认提示词库：覆盖多种任务类型，模拟真实用户提问
+DEFAULT_PROMPTS = [
+    _T("用一句话介绍你自己。"),
+    _T("写一句关于春天的短句。"),
+    _T("帮我把「今天天气不错」翻译成英文。"),
+    _T("用 Python 写一个快速排序，只给代码。"),
+    _T("解释一下什么是负载均衡。"),
+    _T("给一个学习计划表，主题是三个月学完机器学习。"),
+    _T("列举 5 个提高睡眠质量的方法。"),
+    _T("介绍一下量子纠缠，一句话。"),
+    _T("把这段话改得更正式：我们明天开会，可能晚点到。"),
+    _T("推荐 3 本关于商业管理的书。"),
+    _T("用 JSON 格式列出苹果、香蕉、橙子的颜色。"),
+    _T("写一封请假邮件，事假两天。"),
+    _T("解释下什么是反向代理，和正向代理有什么区别？"),
+    _T("给新手讲讲什么是数据库索引。"),
+    _T("写一句广告语，宣传一款主打续航的电动牙刷。"),
+    _T("如何判断一个网页的加载性能是否良好？"),
+    _T("用一句话概括《活着》这本书。"),
+    _T("帮我设计一个 Python 日志模块的接口。"),
+    _T("TCP 和 UDP 有什么区别？"),
+    _T("用英文写一个关于周末旅行的短句。"),
+]
+
+# 随机后缀词库：避免请求被服务端缓存，也让每次请求内容不同
+SUFFIXES = [
+    _T("请简短回答。"),
+    _T("谢谢。"),
+    _T("请给一个例子。"),
+    _T("换个角度说说。"),
+    _T("不超过 30 字。"),
+    _T("请列出要点。"),
+    _T("用第二人称回答。"),
+    _T("假设我是初学者。"),
+]
+
+
+def pick_prompt(prompt_lib, base_prompt, random_mode=False, add_suffix=False, rng=None):
+    """为一次请求挑选提示词。
+
+    random_mode=False -> 始终用 base_prompt（固定提示词）
+    random_mode=True  -> 从 prompt_lib 随机抽一条（库为空则回退到 base_prompt）
+    add_suffix=True   -> 再随机追加一条后缀，进一步制造差异
+    """
+    r = rng or random
+    if not random_mode:
+        return base_prompt
+    lib = [p for p in (prompt_lib or []) if p and p.strip()]
+    if not lib:
+        p = base_prompt
+    else:
+        p = r.choice(lib)
+    if add_suffix and SUFFIXES:
+        p = p + " " + r.choice(SUFFIXES)
+    return p
+
+
+def _estimate_tokens(text: str) -> int:
+    if not text:
+        return 0
+    # 粗略估算：ASCII 4 字符≈1 token，中文 1 字≈1 token
+    ascii_n = sum(1 for c in text if ord(c) < 128)
+    other_n = len(text) - ascii_n
+    return max(1, int(ascii_n / 4 + other_n))
+
+
+def _open_cancellable(url, body, headers, timeout):
+    """建立一个可随时掐断的 HTTP(S) 连接。
+
+    urllib.urlopen 在「已连接但服务端不返回响应头」时无法被外部打断，
+    只能干等到超时。这里自己建连，socket 一旦建好就登记进注册表，
+    任何阶段点「停止」都能立刻 shutdown 掉。
+    """
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname
+    port = parts.port
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+
+    # 走代理：用自适应连接（能自动处理代理返回 HTTP/2 的情况）
+    if PROXY_ENABLED and PROXY_URL:
+        return _AdaptiveConn(url, body, headers, timeout)
+
+    if parts.scheme == "https":
+        ctx = _ssl_context()
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    conn.connect()          # 建连后 socket 立刻可控
+    ACTIVE_REQUESTS.add(conn)
+    try:
+        conn.request("POST", path, body=body, headers=headers)
+    except Exception:
+        ACTIVE_REQUESTS.discard(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
+    return conn
+
+
+def _read_sse(conn, timeout, url=""):
+    """逐行读取 SSE，返回 (首字延迟ms, 总耗时ms, 文本, usage_tokens)"""
+    t0 = time.perf_counter()
+    ttft = None
+    text_parts = []
+    reasoning_parts = []
+    tokens = 0
+    # 响应头阶段也可能卡住，socket 超时由连接层保证
+    resp = conn.getresponse()
+    # http.client 不会对 4xx/5xx 抛异常，必须自己检查状态码
+    if resp.status >= 400:
+        try:
+            err_body = resp.read(500).decode("utf-8", "replace")
+        except Exception:
+            err_body = ""
+        raise HttpStatusError(resp.status, resp.reason, err_body)
+    first_chunk = True
+    while True:
+        raw_line = resp.readline()
+        if not raw_line:
+            break
+        line = raw_line.decode("utf-8", "replace").strip()
+        if not line or not line.startswith("data:"):
+            continue
+        chunk = line[5:].strip()
+        if chunk == "[DONE]":
+            break
+        if first_chunk:
+            ttft = (time.perf_counter() - t0) * 1000.0
+            first_chunk = False
+        try:
+            obj = json.loads(chunk)
+        except Exception:
+            continue
+        for ch in (obj.get("choices") or []):
+            delta = ch.get("delta") or {}
+            piece = delta.get("content")
+            if piece:
+                text_parts.append(piece)
+            # 推理型模型先输出 reasoning_content（思考链），
+            # 不收集会导致 max_tokens 较小时响应内容为空
+            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+            if reasoning:
+                reasoning_parts.append(reasoning)
+        usage = obj.get("usage")
+        if isinstance(usage, dict) and usage.get("completion_tokens"):
+            tokens = int(usage["completion_tokens"])
+    total = (time.perf_counter() - t0) * 1000.0
+    reasoning_only = False
+    if not text_parts and reasoning_parts:
+        # 只输出了思考链（没来得及给正式回答），也要展示出来
+        text_parts.append("".join(reasoning_parts))
+        reasoning_only = True
+    return ttft, total, "".join(text_parts), tokens, reasoning_only
+
+
+def chat_once(base_url, api_key, model, prompt, chat_path="/chat/completions",
+              timeout=120, max_tokens=64, use_stream=True, reasoning_effort=""):
+    """发起一次聊天请求，返回结果 dict（不抛异常，错误写入 ok=False）"""
+    url = base_url.rstrip("/") + "/" + chat_path.lstrip("/")
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": _sanitize_text(prompt)}],
+    }
+    if max_tokens and int(max_tokens) > 0:
+        payload["max_tokens"] = int(max_tokens)
+    if use_stream:
+        payload["stream"] = True
+    # 思考强度（仅推理模型有意义；部分网关不支持，传了会 500）
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
+
+    ttft = None
+    total = None
+    tokens = 0
+    text_parts = []
+    reasoning_only = False
+    t0 = time.perf_counter()
+    try:
+        if use_stream:
+            # SSE：真正逐行读取，首个 data 行即为首字延迟
+            data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(url, data=data,
+                                         headers=_auth_headers(api_key, stream=True), method="POST")
+            conn = _open_cancellable(url, data, _auth_headers(api_key, stream=True), timeout)
+            try:
+                ttft, total, text, tokens, reasoning_only = _read_sse(conn, timeout, url)
+                text_parts.append(text)
+            finally:
+                try:
+                    ACTIVE_REQUESTS.discard(conn)
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if not tokens:
+                tokens = _estimate_tokens("".join(text_parts))
+        else:
+            status, raw, _ = http_request(url, api_key, "POST", payload, timeout=timeout)
+            total = (time.perf_counter() - t0) * 1000.0
+            obj = json.loads(raw.decode("utf-8", "replace"))
+            usage = obj.get("usage") or {}
+            tokens = int(usage.get("completion_tokens") or 0)
+            content = ""
+            reasoning = ""
+            for ch in (obj.get("choices") or []):
+                msg = ch.get("message") or {}
+                content += (msg.get("content") or "")
+                reasoning += (msg.get("reasoning_content") or msg.get("reasoning") or "")
+            if not content and reasoning:
+                content = reasoning
+            text_parts.append(content)
+            if not tokens:
+                tokens = _estimate_tokens(content)
+    except (urllib.error.HTTPError, HttpStatusError) as e:
+        # 原始响应错误：服务端返回什么就显示什么，不加任何前缀修饰
+        try:
+            err = e.read().decode("utf-8", "replace")[:300]
+        except Exception:
+            err = ""
+        code = getattr(e, "code", None) or getattr(e, "status", None)
+        return {"model": model, "ok": False, "error": err,
+                "total_ms": (time.perf_counter() - t0) * 1000.0, "ttft_ms": None,
+                "tokens": 0, "tps": 0.0, "status": code, "response": ""}
+    except Exception as e:
+        # 原始异常信息
+        return {"model": model, "ok": False, "error": str(e),
+                "total_ms": (time.perf_counter() - t0) * 1000.0, "ttft_ms": None,
+                "tokens": 0, "tps": 0.0, "status": None, "response": ""}
+
+    tps = (tokens / (total / 1000.0)) if (total and tokens) else 0.0
+    return {"model": model, "ok": True, "error": "", "total_ms": total,
+            "ttft_ms": ttft, "tokens": tokens, "tps": tps, "status": 200,
+            "response": "".join(text_parts),
+            "reasoning_only": reasoning_only}
+
+
+def fmt_sec(ms, empty=""):
+    """毫秒 -> 秒的显示格式，统一保留 1 位小数（0.5 秒 / 7.2 秒）。
+
+    统一 1 位小数，表格里数字宽度一致才能对齐。
+    """
+    if ms is None:
+        return empty
+    try:
+        v = float(ms)
+    except Exception:
+        return empty
+    return "%.1f" % (v / 1000.0)
+
+
+def model_kind(model_id: str) -> str:
+    """根据模型名判断类型，便于识别 embedding / safety 等非对话模型"""
+    m = (model_id or "").lower()
+    if any(k in m for k in ("embed", "retriev", "nvclip", "clip", "qa-4", "qa-mistral")):
+        return "Embedding"
+    if any(k in m for k in ("safety", "guard", "calibration")):
+        return "Safety"
+    if any(k in m for k in ("vl", "vision", "omni")):
+        return _T("多模态")
+    if any(k in m for k in ("reasoning", "r1", "think")):
+        return _T("推理")
+    return _T("对话")
+
+
+def summarize(records):
+    """records: list[dict] -> dict[model] = 汇总"""
+    out = {}
+    by_model = {}
+    for r in records:
+        by_model.setdefault(r["model"], []).append(r)
+    for model, rs in by_model.items():
+        oks = [r for r in rs if r.get("ok")]
+        totals = [r["total_ms"] for r in oks if r.get("total_ms") is not None]
+        ttfts = [r["ttft_ms"] for r in oks if r.get("ttft_ms") is not None]
+        tpss = [r["tps"] for r in oks if r.get("tps")]
+        srt = sorted(totals)
+        p95 = srt[min(len(srt) - 1, int(round(0.95 * (len(srt) - 1))))] if srt else 0.0
+        p50 = statistics.median(srt) if srt else 0.0
+        out[model] = {
+            "model": model,
+            "count": len(rs),
+            "ok": len(oks),
+            "fail": len(rs) - len(oks),
+            "success_rate": (len(oks) / len(rs) * 100.0) if rs else 0.0,
+            "avg_total": statistics.mean(totals) if totals else 0.0,
+            "p50_total": p50,
+            "p95_total": p95,
+            "min_total": min(totals) if totals else 0.0,
+            "max_total": max(totals) if totals else 0.0,
+            "avg_ttft": statistics.mean(ttfts) if ttfts else 0.0,
+            "avg_tps": statistics.mean(tpss) if tpss else 0.0,
+            "total_time_s": sum(r.get("total_ms") or 0.0 for r in rs) / 1000.0,
+        }
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# 压测子进程
+#
+# 为什么用子进程而不是线程：
+# Python 的 GIL 意味着，几十个网络线程在 socket 上阻塞/唤醒时，
+# 主线程（UI）要等很久才能拿到 GIL，界面就表现为"卡死无响应"。
+# 实测（100 并发、5000 请求）：
+#   线程方案 -> UI 最大延迟 6~22 秒（卡死）
+#   进程方案 -> UI 最大延迟 0.05 秒（完全流畅）
+# 把网络 I/O 放到独立进程，UI 进程只负责收结果和画界面，GIL 就不会打架。
+# --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# 压测工作进程
+#
+# 为什么用独立进程：Python 的 GIL 意味着，几十个网络线程在 socket 上阻塞/
+# 唤醒时，主线程（UI）要等很久才能拿到 GIL。实测 50 并发真实 API 时，
+# UI 线程最长被卡住 30 秒 —— 表格分页解决了渲染开销，但解决不了这个。
+#
+# 把网络 I/O 放到独立进程，UI 进程只负责收结果和画界面，GIL 就不会打架。
+# 进程之间用一行 JSON 配置 + 逐行 JSON 结果通信，简单可靠。
+# --------------------------------------------------------------------------- #
+def _run_bench(settings, emit):
+    """在工作进程里跑压测。每完成一个请求就 emit 一条结果。"""
+    from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait
+
+    base = settings["base"]
+    key = settings["key"]
+    chat_path = settings["chat_path"]
+    models = settings["models"]
+    users = settings["users"]
+    per_user = settings["per_user"]
+    timeout = settings["timeout"]
+    maxtok = settings["maxtok"]
+    use_stream = settings["use_stream"]
+    effort = settings["effort"]
+    prompt = settings["prompt"]
+    random_mode = settings["random_mode"]
+    add_suffix = settings["add_suffix"]
+    prompt_lib = settings["prompt_lib"]
+    max_workers = settings["max_workers"]
+    stop_file = settings.get("stop_file")
+    # 代理配置（主进程传来的）
+    set_proxy(settings.get("proxy") or "", ignore_ssl=settings.get("ignore_ssl", False))
+
+    task_list = []
+    for m in models:
+        for _ in range(users * per_user):
+            task_list.append(m)
+    total_tasks = len(task_list)
+
+    lock = threading.Lock()
+    state = {"done": 0}
+
+    def cancelled():
+        if stop_file:
+            try:
+                return os.path.exists(stop_file)
+            except Exception:
+                return False
+        return False
+
+    def one_request(model):
+        if cancelled():
+            return None
+        try:
+            p = pick_prompt(prompt_lib, prompt, random_mode, add_suffix)
+        except Exception:
+            p = prompt
+        # 编码保险：去掉不能编码成 UTF-8 的字符（如代理字符），
+        # 否则服务端会因非法 UTF-8 直接返回 500
+        p = _sanitize_text(p)
+        try:
+            rec = chat_once(base, key, model, p, chat_path,
+                            timeout, max_tokens=maxtok, use_stream=use_stream,
+                            reasoning_effort=effort)
+        except Exception as e:
+            rec = {"model": model, "ok": False, "error": str(e), "total_ms": 0,
+                   "ttft_ms": None, "tokens": 0, "tps": 0.0, "status": None}
+        rec["prompt_used"] = p
+        rec["effort_used"] = effort or _T("默认")
+        with lock:
+            state["done"] += 1
+        return rec
+
+    pool = ThreadPoolExecutor(max_workers=max_workers)
+    pending = set()
+    nxt = 0
+
+    def submit_more():
+        nonlocal nxt
+        while (not cancelled() and len(pending) < max_workers * 2
+               and nxt < total_tasks):
+            m = task_list[nxt]
+            nxt += 1
+            pending.add(pool.submit(one_request, m))
+
+    try:
+        submit_more()
+        while pending and not cancelled():
+            done_f, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+            for f in done_f:
+                try:
+                    rec = f.result()
+                except Exception as e:
+                    rec = {"model": "?", "ok": False, "error": str(e), "total_ms": 0,
+                           "ttft_ms": None, "tokens": 0, "tps": 0.0, "status": None}
+                if rec is not None:
+                    emit(rec, state["done"], total_tasks)
+            submit_more()
+    finally:
+        try:
+            pool.shutdown(wait=False)
+        except Exception:
+            pass
+    emit(None, state["done"], total_tasks)   # None 表示结束
+
+
+def _worker_main():
+    """--worker 模式：作为独立压测进程运行。
+
+    从 stdin 读一行 JSON 配置，向 stdout 逐行输出 JSON 结果。
+
+    编码说明：这里用二进制模式读 stdin 再显式按 UTF-8 解码。
+    打包后的 EXE 在 Windows 上，sys.stdin.encoding 可能是系统 ANSI 代码页
+    （GBK），直接 readline() 会把中文提示词解成乱码
+    （"用一句话介绍你自己。" -> "鐢ㄤ竴鍙ヨ瘽..."），
+    而乱码里的代理字符是非法 UTF-8，服务端会直接返回 500。
+    显式指定 UTF-8 就不受系统代码页影响了。
+    """
+    try:
+        buf = sys.stdin.buffer.readline()
+    except Exception:
+        try:
+            buf = sys.stdin.readline().encode("utf-8", "replace")
+        except Exception:
+            return
+    if not buf:
+        return
+    try:
+        line = buf.decode("utf-8", "replace")
+        settings = json.loads(line)
+    except Exception:
+        return
+
+    lock = threading.Lock()
+
+    def emit(rec, done, total):
+        # 用二进制写 + 显式 UTF-8 编码：
+        # 打包后的 EXE 在 Windows 上 sys.stdout.encoding 可能是 GBK，
+        # 中文错误信息会变成乱码。二进制写可以彻底避开。
+        # ensure_ascii=True 让 JSON 全是 ASCII，跨进程零编码风险。
+        try:
+            data = (json.dumps({"rec": rec, "done": done, "total": total},
+                               ensure_ascii=True) + "\n").encode("ascii", "replace")
+            with lock:
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
+        except Exception:
+            pass
+
+    try:
+        _run_bench(settings, emit)
+    except Exception as e:
+        try:
+            data = (json.dumps({"error": str(e)}, ensure_ascii=True) + "\n").encode("ascii", "replace")
+            with lock:
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------- #
+# GUI
+# --------------------------------------------------------------------------- #
+class BenchApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        # GIL 切换间隔调小：压测时几十个网络线程在跑，默认 5ms 间隔会让
+        # UI 线程迟迟拿不到 GIL，表现为界面卡住。1ms 能保持界面响应。
+        try:
+            sys.setswitchinterval(0.001)
+        except Exception:
+            pass
+        # 语言：优先读配置文件；没有则弹选择框。
+        # 必须在 build_ui() 之前，界面文字才会用正确的语言绘制。
+        self._init_language()
+        self.title(self.app_name())
+        self.geometry("1360x820")
+        self.minsize(1100, 680)
+
+        self.cfg = self.load_config()
+        self.models = []                 # 全量模型
+        self.checked = set()             # 已勾选模型
+        self.filter_text = ""
+        self.records = []                # 明细结果
+        self.summary = {}
+        self.cancel_event = threading.Event()
+        self.running = False
+        self.run_id = 0              # 运行代号，用于丢弃停止后的残留数据
+        self._rows_capped = False
+        self._rows_capped_notified = False
+        self._q = queue.Queue()
+        self.sort_state = {}             # treeview id -> (col, reverse)
+        self._proc = None                # 压测工作进程
+        self._stop_file = None           # 子进程的停止标记文件
+
+        self.build_style()
+        self.build_ui()
+        self.load_config_to_ui()
+        self._cfg_ready = False
+        self.restore_cached_models()
+        self._cfg_ready = True
+        self.restore_window_state()
+        self.after(100, self._drain_queue)
+
+    def restore_cached_models(self):
+        """从 config.json 恢复上次同步下来的模型与勾选状态（不用重新联网即可开测）"""
+        cached = self.cfg.get("models") or []
+        if not isinstance(cached, list) or not cached:
+            self.update_calc_label()
+            return
+        self.models = [str(m) for m in cached if isinstance(m, (str, int, float))]
+        raw_checked = self.cfg.get("checked") or []
+        self.checked = set(str(m) for m in raw_checked if isinstance(m, (str, int, float)))
+        # 勾选集合里可能有已下线的模型，过滤掉
+        self.checked &= set(self.models)
+        self.render_models()
+        self.update_calc_label()
+        # 状态栏不提示（没必要），详细信息写日志就行
+        try:
+            self.log(_T("从 %s 恢复 %d 个模型，已选 %d 个")
+                     % (CONFIG_FILE, len(self.models), len(self.checked)))
+        except Exception:
+            pass
+
+    # ---------------- 语言 ----------------
+    def on_change_lang(self):
+        """切换语言：保存设置后重建整个界面。"""
+        new_lang = "en" if self.v_lang.get() == "English" else "zh"
+        if new_lang == get_lang():
+            return
+        set_lang(new_lang)
+        try:
+            self.save_config()
+        except Exception:
+            pass
+        self.rebuild_ui()
+
+    def rebuild_ui(self):
+        """重建界面（换语言用）。保留窗口位置和当前数据。"""
+        try:
+            if self.running:
+                self.on_stop()
+        except Exception:
+            pass
+        try:
+            geo = "%dx%d+%d+%d" % (self.winfo_width(), self.winfo_height(),
+                                   self.winfo_rootx(), self.winfo_rooty())
+        except Exception:
+            geo = ""
+        # 记下需要保留的状态
+        try:
+            state = {
+                "base": self.v_base.get(),
+                "key": self.v_key.get(),
+                "auto_v1": self.v_auto_v1.get(),
+                "remember": self.v_remember.get(),
+                "models_path": self.v_models_path.get(),
+                "chat_path": self.v_chat_path.get(),
+                "users": self.v_users.get(),
+                "per_user": self.v_per_user.get(),
+                "timeout": self.v_timeout.get(),
+                "maxtok": self.v_maxtok.get(),
+                "effort": self.v_effort.get(),
+                "stream": self.v_stream.get(),
+                "skip_ns": self.v_skip_ns.get(),
+                "prompt": self.v_prompt.get(),
+                "random_prompt": self.v_random_prompt.get(),
+                "add_suffix": self.v_add_suffix.get(),
+                "prompt_lib": list(self.v_prompt_lib),
+                "filter": self.v_filter.get(),
+                "sort_col": self.v_sortcol.get(),
+                "sort_target": self.v_sorttarget.get(),
+                "models": list(self.models),
+                "checked": set(self.checked),
+                "geo": geo,
+            }
+        except Exception:
+            state = {}
+
+        # 拆掉所有子控件
+        for w in self.winfo_children():
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        try:
+            self.v_prompt_lib = []
+            self.build_style()
+            self.build_ui()
+            # 恢复状态
+            for k, v in state.items():
+                if k in ("models", "checked"):
+                    continue
+                var = getattr(self, "v_" + k, None)
+                if var is not None:
+                    try:
+                        var.set(v)
+                    except Exception:
+                        pass
+            if state.get("models"):
+                self.models = list(state["models"])
+                self.checked = set(state.get("checked") or set())
+                self.render_models()
+            if state.get("filter"):
+                self.v_filter.set(state["filter"])
+            self.update_calc_label()
+            self.update_lib_count()
+            if geo:
+                try:
+                    self.geometry(geo)
+                except Exception:
+                    pass
+            self.title(self.app_name())
+        except Exception as e:
+            try:
+                self.log("重建界面失败: %s" % e)
+            except Exception:
+                pass
+
+    def app_name(self):
+        """窗口标题（跟随语言）"""
+        return APP_NAME if get_lang() == "zh" else APP_NAME_EN
+
+    def _init_language(self):
+        """确定界面语言。
+
+        顺序：config.json 里的 lang -> 环境变量 -> 首次弹选择框。
+        选择结果写回 config.json，之后不再询问。
+        """
+        lang = ""
+        try:
+            if os.path.exists(CONFIG_FILE):
+                with open(CONFIG_FILE, "r", encoding="utf-8-sig") as f:
+                    lang = (json.load(f) or {}).get("lang", "") or ""
+        except Exception:
+            lang = ""
+        if not lang:
+            lang = os.environ.get("MODEL_BENCH_LANG", "") or ""
+        if lang in ("zh", "en"):
+            set_lang(lang)
+        else:
+            # 首次启动：默认中文。用户可以在界面右上角随时切换语言。
+            set_lang("zh")
+
+    # ---------------- 样式 ----------------
+    def build_style(self):
+        st = ttk.Style(self)
+        try:
+            st.theme_use("vista")
+        except Exception:
+            pass
+        st.configure("TButton", padding=(10, 5))
+        st.configure("TLabelframe.Label", font=("Microsoft YaHei UI", 9, "bold"))
+        st.configure("Treeview", rowheight=24, font=("Microsoft YaHei UI", 9))
+        st.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"))
+        # 代理已启用时的按钮样式（只改颜色，不改文字）
+        try:
+            st.configure("ProxyOn.TButton", foreground="#1a7f37")
+        except Exception:
+            pass
+
+    # ---------------- 界面 ----------------
+    def build_ui(self):
+        # ===== 顶部配置区 =====
+        top = ttk.LabelFrame(self, text=_T("连接配置"))
+        top.pack(fill="x", padx=10, pady=(10, 6))
+        self.v_base = tk.StringVar()
+        self.v_key = tk.StringVar()
+        self.v_auto_v1 = tk.BooleanVar(value=True)
+        self.v_remember = tk.BooleanVar(value=True)
+        self.v_models_path = tk.StringVar(value="/models")
+        self.v_chat_path = tk.StringVar(value="/chat/completions")
+
+        # 第一行：地址 + Key，紧凑左对齐；地址框固定短，剩余空间留给 Key
+        row0 = ttk.Frame(top)
+        row0.grid(row=0, column=0, columnspan=7, sticky="we", padx=(8, 8), pady=4)
+        top.columnconfigure(0, weight=1)
+        ttk.Label(row0, text=_T("Sub2API 地址:")).pack(side="left", padx=(0, 4))
+        self.e_base = ttk.Entry(row0, textvariable=self.v_base, width=26)
+        self.e_base.pack(side="left")
+        ttk.Checkbutton(row0, text=_T("自动补 /v1"), variable=self.v_auto_v1).pack(side="left", padx=(8, 0))
+        ttk.Label(row0, text="API Key:").pack(side="left", padx=(16, 4))
+        self.e_key = ttk.Entry(row0, textvariable=self.v_key, show="●")
+        self.e_key.pack(side="left", fill="x", expand=True)
+        ttk.Button(row0, text=_T("显示"), width=6, command=self.toggle_key).pack(side="left", padx=6)
+        ttk.Checkbutton(row0, text=_T("记住 Key"), variable=self.v_remember).pack(side="left", padx=(4, 0))
+
+        # 第二行：路径设置 + 同步按钮，左对齐紧凑排在一起
+        row1 = ttk.Frame(top)
+        row1.grid(row=1, column=0, columnspan=7, sticky="w", padx=(8, 0), pady=(2, 4))
+        ttk.Label(row1, text=_T("同步路径:")).pack(side="left", padx=(0, 4))
+        ttk.Entry(row1, textvariable=self.v_models_path, width=16).pack(side="left")
+        ttk.Label(row1, text=_T("测试路径:")).pack(side="left", padx=(14, 4))
+        ttk.Entry(row1, textvariable=self.v_chat_path, width=20).pack(side="left")
+        self.btn_sync = ttk.Button(row1, text=_T("同步模型"), command=self.on_sync)
+        self.btn_sync.pack(side="left", padx=(14, 0))
+        # 代理配置按钮：紧跟在「同步模型」右边
+        self.btn_proxy = ttk.Button(row1, text=_T("代理配置"), width=9, command=self.on_proxy_config)
+        self.btn_proxy.pack(side="left", padx=(6, 0))
+        # 语言切换：放在代理按钮右边，随时可改
+        ttk.Label(row1, text=_T("语言:")).pack(side="left", padx=(14, 3))
+        self.v_lang = tk.StringVar(value=get_lang())
+        self.cb_lang = ttk.Combobox(row1, textvariable=self.v_lang, width=8,
+                                    state="readonly", values=["中文", "English"])
+        self.cb_lang.pack(side="left")
+        self.cb_lang.bind("<<ComboboxSelected>>", lambda e: self.on_change_lang())
+
+        # ===== 主区：左模型 / 右结果 =====
+        main = ttk.PanedWindow(self, orient="horizontal")
+        main.pack(fill="both", expand=True, padx=10, pady=6)
+
+        # --- 左侧模型 ---
+        left = ttk.LabelFrame(main, text=_T("模型列表（勾选要测试的模型）"))
+        lbar = ttk.Frame(left)
+        lbar.pack(fill="x", padx=6, pady=4)
+        ttk.Button(lbar, text=_T("全选"), width=6, command=lambda: self.check_all(True)).pack(side="left", padx=2)
+        ttk.Button(lbar, text=_T("全不选"), width=8, command=lambda: self.check_all(False)).pack(side="left", padx=2)
+        self.lbl_count = ttk.Label(lbar, text=_T("共 0 个"))
+        self.lbl_count.pack(side="right", padx=4)
+        ttk.Label(left, text=_T("过滤:")).pack(side="top", anchor="w", padx=6)
+        self.v_filter = tk.StringVar()
+        self.v_filter.trace_add("write", lambda *a: self.on_filter())
+        ttk.Entry(left, textvariable=self.v_filter).pack(fill="x", padx=6, pady=(0, 4))
+
+        cols_model = ("chk", "id", "owner")
+        self.tree_model = ttk.Treeview(left, columns=cols_model, show="headings", selectmode="extended")
+        self.tree_model.heading("chk", text=_T("选"))
+        self.tree_model.heading("id", text=_T("模型 ID"))
+        self.tree_model.heading("owner", text=_T("类型"))
+        self.tree_model.column("chk", width=40, anchor="center", stretch=False)
+        self.tree_model.column("id", width=300, stretch=True)
+        self.tree_model.column("owner", width=90, stretch=False)
+        self.tree_model.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        self.tree_model.bind("<Button-1>", self.on_model_click)
+        self.tree_model.bind("<Double-1>", lambda e: self.on_model_click(e, dbl=True))
+        self.main_pane = main
+        main.add(left, weight=1)
+
+        # --- 右侧结果 ---
+        right = ttk.Frame(main)
+        nb = ttk.Notebook(right)
+        nb.pack(fill="both", expand=True)
+
+        # 请求明细（外层容器放横向滚动条，内层放表格和纵向滚动条）
+        f1 = ttk.Frame(nb)
+        inner1 = ttk.Frame(f1)
+        inner1.pack(fill="both", expand=True)
+        # 明细只显示关键指标；提示词和响应内容在双击弹窗里看，
+        # 表格少两列 -> 插入更快、也更清爽。
+        self.cols_detail = ("idx", "model", "ttft", "total", "tokens", "tps", "status",
+                            "error")
+        self.tree_detail = ttk.Treeview(inner1, columns=self.cols_detail, show="headings")
+        headers = {"idx": "#", "model": _T("模型"), "ttft": _T("首字延迟(秒)"), "total": _T("总耗时(秒)"),
+                   "tokens": _T("输出tokens"), "tps": _T("速度(tok/s)"), "status": _T("状态"),
+                   "error": _T("错误")}
+        widths = {"idx": 50, "model": 260, "ttft": 100, "total": 100, "tokens": 95,
+                  "tps": 100, "status": 70, "error": 220}
+        for c in self.cols_detail:
+            self.tree_detail.heading(c, text=headers[c],
+                                     command=lambda cc=c: self.on_sort(self.tree_detail, cc))
+            # 列宽不写死：用户可以直接拖表头边界调整，
+            # stretch=True 让最后一列随窗口宽度自适应。
+            # minwidth 只给个很小的下限，防止拖到看不见。
+            self.tree_detail.column(c, width=widths[c], minwidth=40, stretch=True,
+                                    anchor="w" if c in ("model", "error")
+                                    else "center")
+        # 滚动条布局：纵向在右、横向在下，都在同一个容器里，
+        # 这样两个滚动条始终贴着表格边缘，不会错位。
+        vsb = ttk.Scrollbar(inner1, orient="vertical", command=self.tree_detail.yview)
+        self.tree_detail.configure(yscrollcommand=vsb.set)
+        hsb = ttk.Scrollbar(inner1, orient="horizontal", command=self.tree_detail.xview)
+        self.tree_detail.configure(xscrollcommand=hsb.set)
+        self.tree_detail.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        inner1.rowconfigure(0, weight=1)
+        inner1.columnconfigure(0, weight=1)
+        # 横向滚动条：一直显示，不做自动隐藏
+        self.hsb_detail = hsb
+        self.tree_detail.tag_configure("fail", foreground="#c0392b")
+        self.tree_detail.bind("<Double-1>", self.on_detail_dbl)
+
+
+        nb.add(f1, text=_T("请求明细"))
+
+        # 模型汇总（同样加横向滚动条）
+        f2 = ttk.Frame(nb)
+        inner2 = ttk.Frame(f2)
+        inner2.pack(fill="both", expand=True)
+        self.cols_sum = ("model", "count", "ok", "fail", "rate", "avg", "p50", "p95", "min",
+                         "max", "ttft", "tps", "wall")
+        self.tree_sum = ttk.Treeview(inner2, columns=self.cols_sum, show="headings")
+        sh = {"model": _T("模型"), "count": _T("请求数"), "ok": _T("成功"), "fail": _T("失败"), "rate": _T("成功率(%)"),
+              "avg": _T("平均耗时(秒)"), "p50": _T("P50(秒)"), "p95": _T("P95(秒)"), "min": _T("最快(秒)"),
+              "max": _T("最慢(秒)"), "ttft": _T("平均首字(秒)"), "tps": _T("平均速度(tok/s)"), "wall": _T("累计耗时(秒)")}
+        sw = {"model": 240, "count": 70, "ok": 60, "fail": 60, "rate": 85, "avg": 100, "p50": 90,
+              "p95": 90, "min": 90, "max": 90, "ttft": 100, "tps": 105, "wall": 100}
+        for c in self.cols_sum:
+            self.tree_sum.heading(c, text=sh[c], command=lambda cc=c: self.on_sort(self.tree_sum, cc))
+            # 列宽可拖动，不写死
+            self.tree_sum.column(c, width=sw[c], minwidth=40, stretch=True,
+                                 anchor="w" if c == "model" else "center")
+        vsb2 = ttk.Scrollbar(inner2, orient="vertical", command=self.tree_sum.yview)
+        self.tree_sum.configure(yscrollcommand=vsb2.set)
+        hsb2 = ttk.Scrollbar(inner2, orient="horizontal", command=self.tree_sum.xview)
+        self.tree_sum.configure(xscrollcommand=hsb2.set)
+        self.tree_sum.grid(row=0, column=0, sticky="nsew")
+        vsb2.grid(row=0, column=1, sticky="ns")
+        hsb2.grid(row=1, column=0, sticky="ew")
+        inner2.rowconfigure(0, weight=1)
+        inner2.columnconfigure(0, weight=1)
+        self.hsb_sum = hsb2
+
+        nb.add(f2, text=_T("模型汇总"))
+
+        # 日志
+        f3 = ttk.Frame(nb)
+        self.txt_log = tk.Text(f3, height=10, font=("Consolas", 9))
+        self.txt_log.pack(fill="both", expand=True)
+        nb.add(f3, text=_T("日志"))
+        self.nb = nb
+        main.add(right, weight=3)
+
+        # ===== 底部测试设置 =====
+        bot = ttk.LabelFrame(self, text=_T("测试设置（模拟用户行为）"))
+        bot.pack(fill="x", padx=10, pady=(4, 10))
+        self.v_users = tk.StringVar(value="50")
+        self.v_per_user = tk.StringVar(value="50")
+        self.v_timeout = tk.StringVar(value="30")
+        self.v_maxtok = tk.StringVar(value="256")
+        self.v_effort = tk.StringVar(value=_T("默认"))   # 思考强度
+        self.v_stream = tk.BooleanVar(value=True)
+        self.v_prompt = tk.StringVar(value=_T("用一句话介绍你自己。"))
+        self.v_skip_ns = tk.BooleanVar(value=True)
+        self.v_random_prompt = tk.BooleanVar(value=False)   # 随机提示词
+        self.v_add_suffix = tk.BooleanVar(value=False)      # 随机后缀
+        self.v_prompt_lib = list(DEFAULT_PROMPTS)          # 提示词库
+
+        # 模拟并发用户数 x 每用户对话数 = 总请求数（输入时实时计算）
+        # 注意：弹性列不能设在固定宽度输入框所在列，否则输入框会被压扁
+        ttk.Label(bot, text=_T("模拟用户数(并发):")).grid(row=0, column=0, sticky="e", padx=(8, 3), pady=4)
+        e_users = ttk.Spinbox(bot, from_=1, to=100, increment=10,
+                               textvariable=self.v_users, width=9)
+        e_users.grid(row=0, column=1, sticky="w")
+        ttk.Label(bot, text=_T("每用户对话数:")).grid(row=0, column=2, sticky="e", padx=(12, 3))
+        e_per = ttk.Spinbox(bot, from_=1, to=100000, increment=10,
+                             textvariable=self.v_per_user, width=9)
+        e_per.grid(row=0, column=3, sticky="w")
+        self.lbl_calc = ttk.Label(bot, text="", foreground="#1a7f37", font=("Microsoft YaHei UI", 9, "bold"))
+        self.lbl_calc.grid(row=0, column=4, columnspan=3, sticky="w", padx=(12, 4))
+
+        # 第二组参数单独用 Frame 包起来，左对齐紧凑排列
+        grp2 = ttk.Frame(bot)
+        grp2.grid(row=0, column=7, columnspan=9, sticky="w", padx=(12, 0))
+        ttk.Label(grp2, text=_T("超时(秒):")).pack(side="left", padx=(0, 3))
+        ttk.Entry(grp2, textvariable=self.v_timeout, width=6).pack(side="left")
+        ttk.Label(grp2, text="max_tokens:").pack(side="left", padx=(12, 3))
+        ttk.Entry(grp2, textvariable=self.v_maxtok, width=6).pack(side="left")
+        ttk.Label(grp2, text=_T("思考强度:")).pack(side="left", padx=(12, 3))
+        self.cb_effort = ttk.Combobox(grp2, textvariable=self.v_effort, width=7,
+                                      state="readonly",
+                                      values=[_T("默认"), "minimal", "low", "medium", "high", "max"])
+        self.cb_effort.pack(side="left")
+        ttk.Checkbutton(grp2, text=_T("流式(测首字延迟)"), variable=self.v_stream).pack(side="left", padx=(12, 0))
+        ttk.Checkbutton(grp2, text=_T("跳过 Embedding/Safety"),
+                        variable=self.v_skip_ns).pack(side="left", padx=(10, 0))
+
+        grp3 = ttk.Frame(bot)
+        grp3.grid(row=1, column=0, columnspan=12, sticky="w", padx=(8, 0), pady=4)
+        ttk.Label(grp3, text=_T("提示词:")).pack(side="left", padx=(0, 3))
+        self.e_prompt = ttk.Entry(grp3, textvariable=self.v_prompt, width=42)
+        self.e_prompt.pack(side="left")
+        ttk.Checkbutton(grp3, text=_T("随机模式"), variable=self.v_random_prompt).pack(side="left", padx=(12, 0))
+        ttk.Checkbutton(grp3, text=_T("随机后缀"), variable=self.v_add_suffix).pack(side="left", padx=(10, 0))
+        ttk.Button(grp3, text=_T("编辑提示词库..."), command=self.on_edit_prompts).pack(side="left", padx=(12, 0))
+        self.lbl_lib_count = ttk.Label(grp3, text="")
+        self.lbl_lib_count.pack(side="left", padx=(6, 0))
+
+        ttk.Label(bot, text=_T("提示词库:")).grid(row=2, column=0, sticky="ne", padx=(8, 3), pady=(2, 4))
+        self.txt_prompts = tk.Text(bot, height=3, width=60, wrap="word", font=("Microsoft YaHei UI", 9))
+        self.txt_prompts.grid(row=2, column=1, columnspan=10, sticky="we", pady=(2, 4))
+        self.txt_prompts.insert("1.0", "\n".join(self.v_prompt_lib))
+        self.txt_prompts.bind("<KeyRelease>", lambda e: self.update_lib_count())
+        # 弹性列放在末尾，避免影响上面的固定宽度输入框
+        bot.columnconfigure(15, weight=1)
+
+        # 输入变化时实时重算总请求数
+        for var in (self.v_users, self.v_per_user):
+            var.trace_add("write", lambda *a: self.update_calc_label())
+        # 并发最高 100：输入超过立刻钳回 100
+        def _clamp_users(*a):
+            try:
+                n = int(self.v_users.get())
+                if n > 100:
+                    self.v_users.set("100")
+                    self.log(_T("并发上限为 100，已自动调整"))
+                elif n < 1:
+                    self.v_users.set("1")
+            except Exception:
+                pass
+        self.v_users.trace_add("write", _clamp_users)
+        # 跳过规则变化也会影响实际请求数
+        self.v_skip_ns.trace_add("write", lambda *a: self.update_calc_label())
+
+        # 排序控件（中文显示名 -> 内部字段名）
+        self.SORT_OPTIONS = [
+            (_T("总耗时(秒)"), "total"), (_T("首字延迟(秒)"), "ttft"), (_T("速度(tok/s)"), "tps"),
+            (_T("输出tokens"), "tokens"), (_T("序号"), "idx"), (_T("模型名"), "model"),
+            (_T("状态码"), "status"), (_T("错误信息"), "error"),
+            (_T("请求数"), "count"), (_T("成功数"), "ok"), (_T("失败数"), "fail"), (_T("成功率(%)"), "rate"),
+            (_T("平均耗时(秒)"), "avg"), (_T("P50(秒)"), "p50"), (_T("P95(秒)"), "p95"),
+            (_T("最快(秒)"), "min"), (_T("最慢(秒)"), "max"), (_T("平均首字(秒)"), "ttft_avg"),
+            (_T("累计耗时(秒)"), "wall"),
+        ]
+        self._sort_display = {v: d for d, v in self.SORT_OPTIONS}
+        self.v_sortcol = tk.StringVar(value="total")
+        self.v_sortdir = tk.StringVar(value="desc")
+        ttk.Label(bot, text=_T("排序:")).grid(row=3, column=0, sticky="e", padx=(8, 3))
+        self.cb_sort = ttk.Combobox(bot, textvariable=self.v_sortcol, width=16, state="readonly",
+                                    values=[d for d, _ in self.SORT_OPTIONS])
+        self.cb_sort.grid(row=3, column=1, sticky="w")
+        ttk.Combobox(bot, textvariable=self.v_sortdir, width=6, state="readonly",
+                     values=["desc", "asc"]).grid(row=3, column=2, sticky="w")
+        ttk.Button(bot, text=_T("应用到明细"), command=lambda: self.apply_sort(self.tree_detail)).grid(row=3, column=3, padx=4)
+        ttk.Button(bot, text=_T("应用到汇总"), command=lambda: self.apply_sort(self.tree_sum)).grid(row=3, column=4, padx=4)
+        ttk.Button(bot, text=_T("保存配置"), command=self.on_save_config).grid(row=3, column=5, padx=4)
+
+        self.btn_start = ttk.Button(bot, text=_T("开始测试"), command=self.on_start)
+        self.btn_start.grid(row=3, column=6, padx=6)
+        self.btn_stop = ttk.Button(bot, text=_T("停止"), command=self.on_stop, state="disabled")
+        self.btn_stop.grid(row=3, column=7, padx=4)
+        ttk.Button(bot, text=_T("导出明细CSV"), command=lambda: self.export_csv("detail")).grid(row=3, column=8, padx=4)
+        ttk.Button(bot, text=_T("导出汇总CSV"), command=lambda: self.export_csv("summary")).grid(row=3, column=9, padx=4)
+
+        self.progress = ttk.Progressbar(bot, mode="determinate", length=260)
+        self.progress.grid(row=3, column=10, sticky="w", padx=8)
+        self.lbl_status = ttk.Label(bot, text=_T("就绪"))
+        self.lbl_status.grid(row=3, column=11, sticky="w", padx=6)
+
+    # ---------------- 配置持久化 ----------------
+    def load_config(self):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def save_config(self):
+        """保存配置到 EXE 同目录的 config.json（含地址、Key、模型列表、勾选状态）"""
+        try:
+            if not os.path.isdir(CONFIG_DIR):
+                os.makedirs(CONFIG_DIR, exist_ok=True)
+            data = {"base": self.v_base.get(), "auto_v1": self.v_auto_v1.get(),
+                    "remember": self.v_remember.get(),
+                    "models_path": self.v_models_path.get(), "chat_path": self.v_chat_path.get(),
+                    "users": self.v_users.get(), "per_user": self.v_per_user.get(),
+                    "timeout": self.v_timeout.get(), "effort": self.v_effort.get(),
+                    "maxtok": self.v_maxtok.get(), "stream": self.v_stream.get(),
+                    "skip_ns": self.v_skip_ns.get(),
+                    "prompt": self.v_prompt.get(),
+                    "random_prompt": self.v_random_prompt.get(),
+                    "add_suffix": self.v_add_suffix.get(),
+                    "prompt_lib": self.read_prompt_lib(),
+                    "proxy": get_proxy(),
+                    "ignore_ssl": IGNORE_SSL,
+                    "lang": get_lang(),
+                    "window": self.get_window_state(),
+                    # 同步下来的模型（每次同步覆盖旧的）
+                    "models": list(self.models),
+                    "checked": sorted(self.checked),
+                    "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+            if self.v_remember.get():
+                k = (self.v_key.get() or "").strip()
+                # 防止把脱敏/截断的 key 存进配置（比如 "sk-abc...xyz"），
+                # 否则下次打开就用不了，还很难排查
+                if "..." in k or "…" in k:
+                    try:
+                        self.log(_T("检测到 API Key 里有省略号，疑似被截断，已不保存该 Key"))
+                    except Exception:
+                        pass
+                    k = ""
+                data["key"] = k
+            # 先写临时文件再替换，避免中途崩溃损坏配置
+            tmp = CONFIG_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, CONFIG_FILE)
+            return True
+        except Exception as e:
+            try:
+                self.log(_T("保存配置失败: %s") % e)
+            except Exception:
+                pass
+            return False
+
+    def load_config_to_ui(self):
+        c = self.cfg
+        # 语言（界面文字要按语言显示，所以最先处理）
+        lang = c.get("lang", "")
+        if lang in ("zh", "en"):
+            set_lang(lang)
+        self.v_base.set(c.get("base", ""))
+        self.v_key.set(c.get("key", ""))
+        self.v_auto_v1.set(c.get("auto_v1", True))
+        self.v_remember.set(c.get("remember", True))
+        self.v_models_path.set(c.get("models_path", "/models"))
+        self.v_chat_path.set(c.get("chat_path", "/chat/completions"))
+        self.v_users.set(c.get("users", "50"))
+        self.v_per_user.set(c.get("per_user", "50"))
+        self.v_timeout.set(c.get("timeout", "120"))
+        self.v_maxtok.set(c.get("maxtok", "256"))
+        self.v_effort.set(c.get("effort", _T("默认")))
+        self.v_stream.set(c.get("stream", True))
+        self.v_skip_ns.set(c.get("skip_ns", True))
+        self.v_prompt.set(c.get("prompt", _T("用一句话介绍你自己。")))
+        self.v_random_prompt.set(c.get("random_prompt", False))
+        self.v_add_suffix.set(c.get("add_suffix", False))
+        lib = c.get("prompt_lib")
+        if isinstance(lib, list) and lib:
+            self.v_prompt_lib = [str(x) for x in lib if str(x).strip()]
+            try:
+                self.txt_prompts.delete("1.0", "end")
+                self.txt_prompts.insert("1.0", "\n".join(self.v_prompt_lib))
+            except Exception:
+                pass
+        self.update_lib_count()
+        # 恢复代理配置（代理是全局的，恢复后立刻生效）
+        try:
+            set_proxy(c.get("proxy") or "", ignore_ssl=c.get("ignore_ssl", False))
+            self._update_proxy_button()
+        except Exception:
+            pass
+
+    # ---------------- 工具 ----------------
+    def _int_of(self, var, default=0):
+        try:
+            return max(0, int(str(var.get()).strip()))
+        except Exception:
+            return default
+
+    def testable_models(self):
+        """当前勾选的、且会被实际测试的模型（应用跳过 Embedding/Safety 规则）"""
+        models = [m for m in self.models if m in self.checked]
+        if self.v_skip_ns.get():
+            models = [m for m in models if model_kind(m) not in ("Embedding", "Safety")]
+        return models
+
+    def planned_requests(self):
+        """返回 (用户数, 每用户对话数, 实际测试模型数, 单模型请求数, 总请求数)"""
+        users = self._int_of(self.v_users)
+        per_user = self._int_of(self.v_per_user)
+        n_models = len(self.testable_models())
+        per_model = users * per_user
+        return users, per_user, n_models, per_model, per_model * n_models
+
+    def update_calc_label(self):
+        """输入时实时计算总请求数"""
+        try:
+            users, per_user, n_models, per_model, total = self.planned_requests()
+            if users <= 0 or per_user <= 0:
+                self.lbl_calc.configure(text=_T("请输入用户数与每用户对话数"))
+                return
+            if n_models <= 0:
+                self.lbl_calc.configure(
+                    text=_T("%d 个用户 × %d 次 = 每模型 %d 次，共 %d 次（未选模型）")
+                         % (users, per_user, per_model, per_model))
+                return
+            self.lbl_calc.configure(
+                text=_T("%d 个用户 × %d 次 = 每模型 %d 次 × %d 个模型 = 共 %d 个请求")
+                     % (users, per_user, per_model, n_models, total))
+        except Exception:
+            pass
+
+    def toggle_key(self):
+        self.e_key.configure(show="" if self.e_key.cget("show") else "●")
+
+    # ---------------- 代理配置 ----------------
+    def on_proxy_config(self):
+        """打开代理配置弹窗。
+
+        填 http://172.31.0.1:8080 这样的地址，所有请求（同步模型 + 压测）
+        都会走这个代理，方便抓包排查。留空则关闭代理。
+        """
+        win = tk.Toplevel(self)
+        win.title(_T("代理配置"))
+        win.resizable(False, False)
+        win.transient(self)
+        # 相对主窗口居中（而不是屏幕左上角）
+        self._center_dialog(win, 520, 300)
+
+        ttk.Label(win, text=_T("代理地址（留空 = 不走代理）")).pack(anchor="w", padx=14, pady=(14, 2))
+        ttk.Label(win, text=_T("要停用代理，把下面这栏清空后点「保存并启用」即可。"),
+                  foreground="#666", font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=14)
+        e = ttk.Entry(win, font=("Consolas", 10))
+        e.pack(fill="x", padx=14)
+        e.insert(0, get_proxy())
+
+        ttk.Label(win, text=_T("格式：http://IP:端口   或   https://IP:端口   或   socks5://IP:端口"),
+                  foreground="#666", font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=14, pady=(6, 2))
+
+        # 忽略 SSL 证书错误（抓包代理/自签证书时需要）
+        self.v_ignore_ssl = tk.BooleanVar(value=IGNORE_SSL)
+        ttk.Checkbutton(win, text=_T("忽略 SSL 证书错误（抓包代理用）"),
+                        variable=self.v_ignore_ssl).pack(anchor="w", padx=14, pady=(4, 0))
+
+        # 状态提示
+        self.lbl_proxy_state = ttk.Label(win, text="", foreground="#1a7f37")
+        self.lbl_proxy_state.pack(anchor="w", padx=14, pady=(6, 0))
+
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", padx=14, pady=14)
+
+        def apply_proxy():
+            url = e.get().strip()
+            if url and "://" not in url:
+                url = "http://" + url
+            ignore = bool(self.v_ignore_ssl.get())
+            set_proxy(url, ignore_ssl=ignore)
+            if url:
+                extra = _T(" (已忽略 SSL 证书错误)") if ignore else ""
+                self.lbl_proxy_state.configure(
+                    text=_T("已启用代理: %s%s") % (url, extra), foreground="#1a7f37")
+                self.log(_T("代理已启用: %s%s") % (url, extra))
+            else:
+                self.lbl_proxy_state.configure(
+                    text=_T("已关闭代理（直接走网络）"), foreground="#666")
+                self.log(_T("代理已关闭"))
+            self.save_config()
+            self._update_proxy_button()
+
+        def test_proxy():
+            url = e.get().strip()
+            if not url:
+                self.lbl_proxy_state.configure(text=_T("请先填写代理地址"), foreground="#c0392b")
+                return
+            if "://" not in url:
+                url = "http://" + url
+            set_proxy(url, ignore_ssl=bool(self.v_ignore_ssl.get()))
+            self.lbl_proxy_state.configure(text=_T("正在测试代理..."), foreground="#666")
+            win.update_idletasks()
+
+            def work():
+                try:
+                    base = self.base_url()
+                    key = self.v_key.get()
+                    models = fetch_models(base, key, self.v_models_path.get(), timeout=20)
+                    msg = _T("代理可用，拿到 %d 个模型") % len(models)
+                    color = "#1a7f37"
+                except Exception as ex:
+                    msg = _T("代理测试失败: %s") % str(ex)[:160]
+                    color = "#c0392b"
+                try:
+                    win.after(0, lambda: self.lbl_proxy_state.configure(text=msg, foreground=color))
+                except Exception:
+                    pass
+
+            threading.Thread(target=work, daemon=True).start()
+
+        ttk.Button(btns, text=_T("保存并启用"), command=apply_proxy).pack(side="left", padx=2)
+        ttk.Button(btns, text=_T("测试连通性"), command=test_proxy).pack(side="left", padx=2)
+        # 不放「关闭」「关闭代理」按钮：
+        # 关窗用右上角 X；要停用代理，把上面的输入框清空再点「保存并启用」即可。
+
+        e.focus_set()
+
+    def _center_dialog(self, win, width, height):
+        """把弹窗相对主窗口居中显示。"""
+        try:
+            win.update_idletasks()
+            win_w = win.winfo_reqwidth()
+            win_h = win.winfo_reqheight()
+            if win_w > width:
+                width = win_w
+            if win_h > height:
+                height = win_h
+            # 主窗口的位置和尺寸
+            px = self.winfo_rootx()
+            py = self.winfo_rooty()
+            pw = self.winfo_width()
+            ph = self.winfo_height()
+            x = px + (pw - width) // 2
+            y = py + (ph - height) // 2   # 上下居中
+            # 别超出屏幕
+            sw = win.winfo_screenwidth()
+            sh = win.winfo_screenheight()
+            x = max(0, min(x, sw - width))
+            y = max(0, min(y, sh - height))
+            win.geometry("%dx%d+%d+%d" % (width, height, x, y))
+            win.update_idletasks()
+        except Exception:
+            try:
+                win.geometry("%dx%d" % (width, height))
+            except Exception:
+                pass
+
+    def _update_proxy_button(self):
+        """代理按钮文字保持不变（无论有没有配代理都是「代理配置」）。
+
+        有代理时只改颜色提示，不改文字，避免按钮宽度跳动。
+        """
+        try:
+            p = get_proxy()
+            self.btn_proxy.configure(text=_T("代理配置"))
+            if p:
+                self.btn_proxy.configure(style="ProxyOn.TButton")
+            else:
+                self.btn_proxy.configure(style="TButton")
+        except Exception:
+            pass
+
+    def log(self, msg):
+        """写日志。
+
+        tkinter 不是线程安全的：如果从工作线程调用会抛
+        "main thread is not in main loop"。这里检测到非主线程时
+        改为把消息塞进队列，由主线程的队列泵统一输出。
+        """
+        try:
+            if threading.current_thread() is not threading.main_thread():
+                self._q.put(("log", msg, None, None, None))
+                return
+        except Exception:
+            pass
+        try:
+            self.txt_log.insert("end", "[%s] %s\n" % (time.strftime("%H:%M:%S"), msg))
+            self.txt_log.see("end")
+        except Exception:
+            pass
+
+    def base_url(self):
+        return normalize_base(self.v_base.get(), self.v_auto_v1.get())
+
+    # ---------------- 同步模型 ----------------
+    def on_sync(self):
+        if self.running:
+            return
+        try:
+            base = self.base_url()
+        except Exception as e:
+            messagebox.showwarning(_T("提示"), str(e))
+            return
+        # 注意：tkinter 控件不是线程安全的，必须在主线程读完再传给工作线程
+        api_key = self.v_key.get()
+        models_path = self.v_models_path.get()
+        self.btn_sync.configure(state="disabled")
+        self.lbl_status.configure(text=_T("同步模型中..."))
+        self.log(_T("同步模型: %s%s") % (base, models_path))
+
+        def work():
+            try:
+                models = fetch_models(base, api_key, models_path, timeout=30)
+                self._q.put(("models", models, None, None))
+            except Exception as e:
+                self._q.put(("models", None, str(e), None))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------------- 模型列表交互 ----------------
+    def on_model_click(self, event, dbl=False):
+        if self.tree_model.identify_region(event.x, event.y) != "cell":
+            return
+        row = self.tree_model.identify_row(event.y)
+        if not row:
+            return
+        col = self.tree_model.identify_column(event.x)
+        if col == "#1":  # 勾选列
+            mid = self.tree_model.set(row, "id")
+            if mid in self.checked:
+                self.checked.discard(mid)
+                self.tree_model.set(row, "chk", CHECK_OFF)
+            else:
+                self.checked.add(mid)
+                self.tree_model.set(row, "chk", CHECK_ON)
+            self.update_count_label()
+        elif dbl:
+            mid = self.tree_model.set(row, "id")
+            if mid in self.checked:
+                self.checked.discard(mid)
+                self.tree_model.set(row, "chk", CHECK_OFF)
+            else:
+                self.checked.add(mid)
+                self.tree_model.set(row, "chk", CHECK_ON)
+            self.update_count_label()
+
+    def visible_models(self):
+        f = (self.filter_text or "").strip().lower()
+        if not f:
+            return list(self.models)
+        return [m for m in self.models if f in m.lower()]
+
+    def on_filter(self):
+        self.filter_text = self.v_filter.get()
+        self.render_models()
+
+    def render_models(self):
+        keep_open = {m for m in self.models if m in self.checked}
+        self.tree_model.delete(*self.tree_model.get_children())
+        for m in self.visible_models():
+            self.tree_model.insert("", "end", values=(CHECK_ON if m in keep_open else CHECK_OFF, m, model_kind(m)))
+        self.update_count_label()
+
+    def update_count_label(self):
+        self.lbl_count.configure(text=_T("共 %d 个 / 已选 %d 个") % (len(self.models), len(self.checked)))
+        self.update_calc_label()
+        # 勾选变化即落盘，保证下次打开还是同样的选择
+        if getattr(self, "_cfg_ready", False):
+            self.save_config()
+
+    def check_all(self, state):
+        """全选/全不选。
+
+        全选作用于「全部模型」而不是只作用于过滤后可见的，
+        避免输入过滤词后点全选只勾上一部分、让人以为漏勾了。
+        """
+        if state:
+            self.checked = set(self.models)
+        else:
+            self.checked = set()
+        self.render_models()
+
+    # ---------------- 开始测试 ----------------
+    def on_start(self):
+        if self.running:
+            return
+        models = self.testable_models()
+        skipped = [m for m in self.models if m in self.checked and m not in models]
+        if skipped:
+            self.log(_T("已跳过 %d 个非对话模型: %s") % (len(skipped), ", ".join(skipped[:8])))
+        if not models:
+            messagebox.showwarning(_T("提示"), _T("请先同步模型并勾选至少一个可测试的对话模型"))
+            return
+        try:
+            base = self.base_url()
+            users = max(1, self._int_of(self.v_users, 1))
+            per_user = max(1, self._int_of(self.v_per_user, 1))
+            # 并发最高 100：超过就钳到 100，并把输入框改回来
+            if users > MAX_CONCURRENCY:
+                users = MAX_CONCURRENCY
+                try:
+                    self.v_users.set(str(MAX_CONCURRENCY))
+                except Exception:
+                    pass
+            timeout = max(1, int(self.v_timeout.get()))
+            maxtok = int(self.v_maxtok.get())
+        except Exception as e:
+            messagebox.showwarning(_T("提示"), _T("参数不合法: %s") % e)
+            return
+        prompt = self.v_prompt.get()
+        use_stream = self.v_stream.get()
+        key = self.v_key.get()
+        chat_path = self.v_chat_path.get()
+        # 随机设置（主线程读取后传给工作线程）
+        random_mode = self.v_random_prompt.get()
+        add_suffix = self.v_add_suffix.get()
+        # 思考强度："默认" 表示不传该参数（部分网关不支持，传了会 500）
+        effort_val = self.v_effort.get()
+        effort = "" if effort_val in (_T("默认"), "", None) else effort_val
+        prompt_lib = self.read_prompt_lib()
+        rng = random.Random()   # 每个测试用独立随机源，避免多线程共享状态
+
+        per_model = users * per_user
+        total = per_model * len(models)
+
+        # 并发最高 100（压测跑在独立子进程里，不会卡住界面）
+        max_workers = max(1, min(users, MAX_CONCURRENCY))
+        if total > MAX_DISPLAY_ROWS:
+            self.log(_T("注意：共 %d 个请求，表格只显示前 %d 行，其余仍完整保留并可导出 CSV")
+                     % (total, MAX_DISPLAY_ROWS))
+
+        # 运行代号：停止后残留的旧线程若再推数据，会因代号不符被丢弃
+        self.run_id += 1
+        run_id = self.run_id
+
+        self.records = []
+        self.summary = {}
+        self._rows_capped = False
+        self._rows_capped_notified = False
+        self._row_seq = 0
+        self._shown = 0
+        self.tree_detail.delete(*self.tree_detail.get_children())
+        self._shown = 0
+        self.tree_sum.delete(*self.tree_sum.get_children())
+        self.cancel_event.clear()
+        self.running = True
+        self.save_config()
+        self.btn_start.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
+        self.btn_sync.configure(state="disabled")
+        self.progress.configure(maximum=total, value=0)
+        self.lbl_status.configure(text=_T("测试中: 0/%d") % total)
+        self.log(_T("开始测试: %d 个模型 x %d 个用户 x %d 次对话 = 共 %d 个请求, 并发 %d, 流式=%s")
+                 % (len(models), users, per_user, total, users, use_stream))
+
+        def worker():
+            """启动压测子进程（自身 EXE --worker 模式）。
+
+            网络 I/O 全在独立进程里跑，UI 进程只收结果、画界面。
+            这样 50 个并发也不会把界面卡住（Python 的 GIL 会让
+            同进程的几十个网络线程把 UI 线程饿死，实测能卡 30 秒）。
+
+            用「自身 EXE --worker」而不是 multiprocessing：
+            Windows 下 multiprocessing 的 spawn 在打包环境里会重开 GUI、
+            管道卡死等问题；自身 EXE 走 stdin/stdout 通信最稳。
+            """
+            import subprocess
+
+            stop_file = os.path.join(CONFIG_DIR, "_stop_%d.flag" % os.getpid())
+            try:
+                if os.path.exists(stop_file):
+                    os.remove(stop_file)
+            except Exception:
+                pass
+            self._stop_file = stop_file
+
+            settings = {
+                "base": base, "key": key, "chat_path": chat_path,
+                "models": models, "users": users, "per_user": per_user,
+                "timeout": timeout, "maxtok": maxtok, "use_stream": use_stream,
+                "effort": effort, "prompt": prompt,
+                "random_mode": random_mode, "add_suffix": add_suffix,
+                "prompt_lib": prompt_lib,
+                "max_workers": max_workers,
+                "stop_file": stop_file,
+                "proxy": get_proxy(),
+                "ignore_ssl": IGNORE_SSL,
+            }
+
+            # 打包后用自身 EXE；源码运行时用当前解释器
+            if getattr(sys, "frozen", False):
+                cmd = [sys.executable, "--worker"]
+            else:
+                cmd = [sys.executable, os.path.abspath(__file__), "--worker"]
+
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = "utf-8"
+
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    # 二进制模式：stdin/stdout 都按原始字节收发，
+                    # 由我们自己负责 UTF-8 编解码，绕开系统代码页问题
+                    text=False,
+                    bufsize=0,
+                )
+            except Exception as e:
+                self._q.put(("fatal", _T("启动压测进程失败: %s") % e, None, None, run_id))
+                return
+
+            self._proc = proc
+            self.log(_T("压测进程已启动 (pid=%s, 并发 %d)") % (proc.pid, max_workers))
+
+            # 把设置写给子进程。
+            # 用二进制写 + ensure_ascii=True：
+            # JSON 里的中文会变成 \uXXXX 转义，子进程解码后完全还原成原中文，
+            # 这样跨进程传输完全不受 Windows 系统代码页(GBK)影响。
+            try:
+                data = (json.dumps(settings, ensure_ascii=True) + "\n").encode("ascii", "replace")
+                proc.stdin.write(data)
+                proc.stdin.flush()
+            except Exception as e:
+                self._q.put(("fatal", _T("向压测进程发送设置失败: %s") % e, None, None, run_id))
+                return
+
+            def reader():
+                """读取子进程回传的结果，塞进主进程的队列（二进制读 + UTF-8 解码）"""
+                try:
+                    for raw_line in iter(proc.stdout.readline, b""):
+                        line = raw_line.decode("utf-8", "replace").strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except Exception:
+                            continue
+                        if "error" in obj:
+                            self._q.put(("fatal", obj["error"], None, None, run_id))
+                            return
+                        rec = obj.get("rec")
+                        done = obj.get("done")
+                        total = obj.get("total")
+                        if rec is None:
+                            # 结束标记
+                            self._q.put(("done", None, done, total, run_id))
+                        else:
+                            self._q.put(("rec", rec, done, total, run_id))
+                except Exception:
+                    pass
+
+            def watcher():
+                """等子进程结束"""
+                try:
+                    proc.wait()
+                except Exception:
+                    pass
+                try:
+                    err = proc.stderr.read()
+                    if err:
+                        err = err.decode("utf-8", "replace")
+                    if err and err.strip():
+                        self._q.put(("log", _T("压测进程: %s") % err.strip()[:300],
+                                     None, None, run_id))
+                except Exception:
+                    pass
+                # 子进程没发结束标记时补一个
+                if not self.cancel_event.is_set():
+                    self._q.put(("done", None, None, None, run_id))
+
+            threading.Thread(target=reader, daemon=True).start()
+            threading.Thread(target=watcher, daemon=True).start()
+
+        # 启动压测进程
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_stop(self):
+        """停止：立刻终止压测进程，界面马上恢复可用"""
+        self.cancel_event.set()
+        # 通知子进程停止（它会检查这个标记文件）
+        try:
+            if self._stop_file:
+                with open(self._stop_file, "w") as f:
+                    f.write("1")
+        except Exception:
+            pass
+        # 掐断主进程里在途的 HTTP 连接（同步模型时用）
+        try:
+            ACTIVE_REQUESTS.close_all()
+        except Exception:
+            pass
+        # 强制结束压测进程
+        try:
+            proc = self._proc
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1)
+                except Exception:
+                    pass
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        # 立刻恢复界面，不等剩余请求超时（否则界面会一直显示"正在停止"）
+        self.running = False
+        self.btn_start.configure(state="normal")
+        self.btn_stop.configure(state="disabled")
+        self.btn_sync.configure(state="normal")
+        self.lbl_status.configure(text=_T("已停止 (%d 条记录)") % len(self.records))
+        self.log(_T("已停止 (%d 条记录)") % len(self.records))
+
+    # ---------------- 结果渲染 ----------------
+    def _detail_values(self, rec):
+        """明细行数据（时间单位：秒）
+
+        只放关键指标。提示词和响应内容在双击弹窗里看，
+        主线程不做任何长字符串处理，插入最快。
+        """
+        err = rec.get("error") or ""
+        if len(err) > 120:
+            err = err[:120] + "..."
+        return (rec.get("idx"), rec["model"],
+                fmt_sec(rec.get("ttft_ms")),
+                fmt_sec(rec.get("total_ms")),
+                rec.get("tokens", 0), ("%.2f" % rec.get("tps", 0.0)),
+                rec.get("status") or "", err)
+
+    def _summary_values(self, s):
+        """汇总行数据（时间单位：秒）"""
+        return (s["model"], s["count"], s["ok"], s["fail"], "%.1f" % s["success_rate"],
+                fmt_sec(s["avg_total"]), fmt_sec(s["p50_total"]), fmt_sec(s["p95_total"]),
+                fmt_sec(s["min_total"]), fmt_sec(s["max_total"]), fmt_sec(s["avg_ttft"]),
+                "%.2f" % s["avg_tps"], "%.1f" % s["total_time_s"])
+
+    def add_detail_row(self, rec):
+        tag = "fail" if not rec.get("ok") else ""
+        self.tree_detail.insert("", "end", values=self._detail_values(rec),
+                                tags=(tag,) if tag else ())
+
+    def render_summary(self):
+        self.tree_sum.delete(*self.tree_sum.get_children())
+        for m, s in self.summary.items():
+            self.tree_sum.insert("", "end", values=self._summary_values(s))
+
+    # ---------------- 排序 ----------------
+    def on_detail_dbl(self, event):
+        """双击明细行：查看该次请求完整信息 + 模型返回的响应内容"""
+        row = self.tree_detail.identify_row(event.y)
+        if not row:
+            return
+        try:
+            idx = int(self.tree_detail.set(row, "idx"))
+        except Exception:
+            return
+        rec = next((r for r in self.records if r.get("idx") == idx), None)
+        if not rec:
+            return
+        info = (_T("模型: %s\n序号: %s\n首字延迟: %s 秒\n总耗时: %s 秒\n输出tokens: %s\n"
+                   "速度: %.2f tok/s\n思考强度: %s\n状态: %s")
+                % (rec["model"], rec.get("idx"),
+                   fmt_sec(rec.get("ttft_ms"), "N/A"),
+                   fmt_sec(rec.get("total_ms"), "0"),
+                   rec.get("tokens", 0), rec.get("tps", 0.0),
+                   rec.get("effort_used", _T("默认")), rec.get("status") or _T("无")))
+        prompt_text = rec.get("prompt_used", "")
+        response_text = rec.get("response", "") or ""
+        error_text = rec.get("error", "") or ""
+
+        win = tk.Toplevel(self)
+        win.title(_T("请求详情 #%s - %s") % (idx, rec["model"]))
+        win.minsize(520, 360)
+        self._center_dialog(win, 760, 620)
+
+        # --- 顶部：请求信息 ---
+        top = ttk.Frame(win)
+        top.pack(fill="x", padx=10, pady=(10, 4))
+        tinfo = tk.Text(top, height=8, wrap="word", font=("Consolas", 10),
+                        relief="flat", background="#f5f5f5")
+        tinfo.pack(fill="x")
+        tinfo.insert("1.0", info)
+        tinfo.configure(state="disabled")
+
+        # --- 中部：本次提示词 ---
+        mid = ttk.LabelFrame(win, text=_T("本次提示词"))
+        mid.pack(fill="x", padx=10, pady=4)
+        tprompt = tk.Text(mid, height=3, wrap="word", font=("Microsoft YaHei UI", 10))
+        tprompt.pack(fill="x", padx=4, pady=4)
+        tprompt.insert("1.0", prompt_text or _T("(无)"))
+        tprompt.configure(state="disabled")
+
+        # --- 下部：模型响应内容 ---
+        if response_text.strip():
+            box_title = _T("模型响应内容")
+            if rec.get("reasoning_only"):
+                box_title += _T("（推理模型：本次只输出了思考链，max_tokens 可能偏小）")
+        elif error_text.strip():
+            box_title = _T("错误信息")
+        else:
+            box_title = _T("模型响应内容（空）")
+        resp_frame = ttk.LabelFrame(win, text=box_title)
+        resp_frame.pack(fill="both", expand=True, padx=10, pady=4)
+        tresp = tk.Text(resp_frame, wrap="word", font=("Microsoft YaHei UI", 10))
+        tresp.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=4)
+        vsb = ttk.Scrollbar(resp_frame, orient="vertical", command=tresp.yview)
+        tresp.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y", padx=(0, 4), pady=4)
+        if response_text.strip():
+            tresp.insert("1.0", response_text)
+        elif error_text.strip():
+            tresp.insert("1.0", error_text)
+            tresp.configure(foreground="#c0392b")
+        else:
+            tresp.insert("1.0", _T("(本次请求没有返回内容)"))
+        tresp.configure(state="disabled")
+
+        # --- 底部按钮 ---
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", padx=10, pady=(0, 10))
+        ttk.Button(btns, text=_T("复制响应"), command=lambda: self.copy_to_clipboard(
+            response_text or error_text)).pack(side="left", padx=2)
+        ttk.Button(btns, text=_T("复制提示词"), command=lambda: self.copy_to_clipboard(
+            prompt_text)).pack(side="left", padx=2)
+        ttk.Button(btns, text=_T("复制全部"), command=lambda: self.copy_to_clipboard(
+            info + _T("\n\n[提示词]\n") + prompt_text + _T("\n\n[响应]\n") +
+            (response_text or error_text))).pack(side="left", padx=2)
+        ttk.Button(btns, text=_T("关闭"), command=win.destroy).pack(side="right", padx=2)
+
+    def copy_to_clipboard(self, text):
+        """复制文本到剪贴板"""
+        if not text:
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update()
+            self.log(_T("已复制 %d 个字符到剪贴板") % len(text))
+        except Exception as e:
+            self.log(_T("复制失败: %s") % e)
+
+    # 需要按数值排序的字段
+    NUMERIC_FIELDS = {
+        "total_ms", "ttft_ms", "tps", "tokens", "idx", "status",
+        "count", "ok", "fail", "success_rate",
+        "avg_total", "p50_total", "p95_total", "min_total", "max_total",
+        "avg_ttft", "avg_tps", "total_time_s",
+    }
+
+    def _sort_value(self, rec, col):
+        v = rec.get(col)
+        if v is None:
+            v = ""
+        if col in ("total_ms", "ttft_ms", "tps"):
+            return float(v or 0)
+        if col in ("tokens", "idx", "count", "ok", "fail"):
+            try:
+                return int(v or 0)
+            except Exception:
+                return 0
+        if col in ("status",):
+            try:
+                return int(v)
+            except Exception:
+                return 0
+        if col in ("success_rate", "avg_total", "p50_total", "p95_total", "min_total",
+                   "max_total", "avg_ttft", "avg_tps", "total_time_s"):
+            try:
+                return float(v or 0)
+            except Exception:
+                return 0.0
+        if isinstance(v, str):
+            return v.lower()
+        return v
+
+    def on_sort(self, tree, col):
+        cur = self.sort_state.get(id(tree))
+        if cur and cur[0] == col:
+            rev = not cur[1]
+        else:
+            rev = False
+        self.sort_state[id(tree)] = (col, rev)
+        # 同步到下拉框（中文显示名）
+        key = col
+        if col in ("ttft_ms", "total_ms"):
+            key = "ttft" if col == "ttft_ms" else "total"
+        display = self._sort_display.get(key, key)
+        self.v_sortcol.set(display)
+        self.v_sortdir.set("desc" if rev else "asc")
+        self.apply_sort(tree, col, rev)
+
+    def apply_sort(self, tree, col=None, rev=None):
+        if col is None:
+            col = self.v_sortcol.get()
+            # 显示名 -> 内部字段名
+            for d, v in self.SORT_OPTIONS:
+                if d == col:
+                    col = v
+                    break
+        if rev is None:
+            rev = self.v_sortdir.get() == "desc"
+        if tree is self.tree_detail:
+            recs = self.records
+        else:
+            recs = [self.summary[k] for k in self.summary]
+        alias = {"total": "total_ms", "ttft": "ttft_ms", "idx": "idx", "model": "model",
+                 "tps": "tps", "tokens": "tokens", "status": "status", "error": "error",
+                 "prompt": "prompt_used", "response": "response",
+                 "count": "count", "ok": "ok", "fail": "fail", "rate": "success_rate",
+                 "avg": "avg_total", "p50": "p50_total", "p95": "p95_total",
+                 "min": "min_total", "max": "max_total", "ttft_avg": "avg_ttft",
+                 "wall": "total_time_s"}
+        key = alias.get(col, col)
+        recs.sort(key=lambda r: self._sort_value(r, key), reverse=rev)
+        if tree is self.tree_detail:
+            self.tree_detail.delete(*self.tree_detail.get_children())
+            self._shown = 0
+            for r in recs:
+                tag = "fail" if not r.get("ok") else ""
+                self.tree_detail.insert("", "end", values=self._detail_values(r),
+                                        tags=(tag,) if tag else ())
+                self._shown += 1
+        else:
+            self.tree_sum.delete(*self.tree_sum.get_children())
+            for s in recs:
+                self.tree_sum.insert("", "end", values=self._summary_values(s))
+        self.log(_T("排序: %s %s") % (col, _T("降序") if rev else _T("升序")))
+
+    # ---------------- 窗口状态持久化 ----------------
+    def get_window_state(self):
+        """获取窗口尺寸/位置和左右分栏比例"""
+        try:
+            geo = self.geometry()      # 形如 "1360x820+100+50"
+            # geometry 格式不固定：可能有 "-x" 表示在屏幕左侧，负偏移也要处理
+            parts = geo.replace("-", "+-").split("+")
+            wh = parts[0].split("x")
+            state = {"w": int(wh[0]), "h": int(wh[1])}
+            if len(parts) >= 3:
+                state["x"] = int(parts[1])
+                state["y"] = int(parts[2])
+            # 左右分栏比例（sash 位置）
+            try:
+                sash = self.main_pane.sashpos(0)
+                state["sash"] = int(sash)
+            except Exception:
+                pass
+            return state
+        except Exception:
+            return {}
+
+    def restore_window_state(self):
+        """从配置恢复窗口尺寸/位置和分栏比例"""
+        st = self.cfg.get("window") or {}
+        if not isinstance(st, dict) or not st:
+            return
+        try:
+            w = int(st.get("w") or 0)
+            h = int(st.get("h") or 0)
+            if w >= 900 and h >= 600:
+                if "x" in st and "y" in st:
+                    self.geometry("%dx%d+%d+%d" % (w, h, int(st["x"]), int(st["y"])))
+                else:
+                    self.geometry("%dx%d" % (w, h))
+            if "sash" in st:
+                self._restore_sash(int(st["sash"]))
+        except Exception:
+            pass
+
+    def _restore_sash(self, pos):
+        """恢复左右分栏位置（布局需要时间，分几次尝试）"""
+        def attempt(n):
+            try:
+                if not self.winfo_exists():
+                    return
+                if not self.main_pane.winfo_exists():
+                    return
+                cur = self.main_pane.sashpos(0)
+                # 已经接近目标就不再重复设置
+                if abs(cur - pos) <= 4 or n <= 0:
+                    return
+                self.main_pane.sashpos(0, pos)
+            except Exception:
+                pass
+            if n > 0:
+                self.after(250, attempt, n - 1)
+
+        try:
+            self.after(300, attempt, 6)
+        except Exception:
+            pass
+
+    def save_window_state(self):
+        """保存窗口状态（供下次启动恢复）"""
+        try:
+            data = self.get_window_state()
+            if not data:
+                return
+            cfg = {}
+            try:
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    cfg = json.load(f)
+            except Exception:
+                cfg = {}
+            cfg["window"] = data
+            tmp = CONFIG_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, CONFIG_FILE)
+        except Exception:
+            pass
+
+    # ---------------- 提示词库 ----------------
+    def read_prompt_lib(self):
+        """从文本框读取提示词库（每行一条，去掉空行）"""
+        try:
+            raw = self.txt_prompts.get("1.0", "end")
+        except Exception:
+            return list(self.v_prompt_lib)
+        lines = [ln.strip() for ln in raw.splitlines()]
+        return [ln for ln in lines if ln]
+
+    def update_lib_count(self):
+        try:
+            n = len(self.read_prompt_lib())
+            self.lbl_lib_count.configure(text=_T("(%d 条)") % n)
+        except Exception:
+            pass
+
+    def on_edit_prompts(self):
+        """打开提示词库编辑弹窗"""
+        win = tk.Toplevel(self)
+        win.title(_T("编辑提示词库"))
+        self._center_dialog(win, 760, 520)
+        top = ttk.Frame(win)
+        top.pack(fill="x", padx=8, pady=(8, 4))
+        ttk.Label(top, text=_T("每行一条提示词；开启「随机模式」后每次请求随机抽一条。"
+                               "勾选「随机后缀」还会再追加一句随机要求。")).pack(side="left")
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", padx=8, pady=4)
+        ttk.Button(btns, text=_T("恢复默认"), command=self.reset_prompts).pack(side="left", padx=2)
+        ttk.Button(btns, text=_T("清空"), command=lambda: self.txt_prompts.delete("1.0", "end")).pack(side="left", padx=2)
+        ttk.Button(btns, text=_T("保存并关闭"), command=lambda: self.save_prompts(win)).pack(side="right", padx=2)
+        ttk.Button(btns, text=_T("取消"), command=win.destroy).pack(side="right", padx=2)
+        txt = tk.Text(win, wrap="word", font=("Microsoft YaHei UI", 10))
+        txt.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        txt.insert("1.0", "\n".join(self.read_prompt_lib()))
+        win.transient(self)
+
+    def reset_prompts(self):
+        self.txt_prompts.delete("1.0", "end")
+        self.txt_prompts.insert("1.0", "\n".join(DEFAULT_PROMPTS))
+        self.update_lib_count()
+
+    def save_prompts(self, win):
+        self.v_prompt_lib = self.read_prompt_lib()
+        self.update_lib_count()
+        self.save_config()
+        win.destroy()
+
+    # ---------------- 导出 ----------------
+    def on_save_config(self):
+        self.save_config()
+        self.log(_T("配置已保存到 %s") % CONFIG_FILE)
+        messagebox.showinfo(_T("已保存"), _T("配置已保存:\n%s") % CONFIG_FILE)
+
+    def export_csv(self, kind):
+        if kind == "detail":
+            if not self.records:
+                messagebox.showinfo(_T("提示"), _T("还没有明细数据"))
+                return
+            cols = ["idx", "model", "ttft_sec", "total_sec", "tokens", "tps", "status",
+                    "prompt", "response", "error"]
+            names = [_T("序号"), _T("模型"), _T("首字延迟(秒)"), _T("总耗时(秒)"), _T("输出tokens"), _T("速度(tok/s)"),
+                     _T("状态"), _T("本次提示词"), _T("响应内容"), _T("错误")]
+            data = []
+            for r in self.records:
+                data.append([r.get("idx"), r["model"],
+                             round((r.get("ttft_ms") or 0) / 1000.0, 1),
+                             round((r.get("total_ms") or 0) / 1000.0, 1),
+                             r.get("tokens"), round(r.get("tps", 0.0), 3), r.get("status"),
+                             r.get("prompt_used", ""), r.get("response", ""),
+                             r.get("error", "")])
+        else:
+            if not self.summary:
+                messagebox.showinfo(_T("提示"), _T("还没有汇总数据"))
+                return
+            cols = ["model", "count", "ok", "fail", "success_rate", "avg_total", "p50_total",
+                    "p95_total", "min_total", "max_total", "avg_ttft", "avg_tps", "total_time_s"]
+            names = [_T("模型"), _T("请求数"), _T("成功"), _T("失败"), _T("成功率(%)"), _T("平均耗时(秒)"), _T("P50(秒)"), _T("P95(秒)"),
+                     _T("最快(秒)"), _T("最慢(秒)"), _T("平均首字(秒)"), _T("平均速度(tok/s)"), _T("累计耗时(秒)")]
+            data = []
+            for s in self.summary.values():
+                row = []
+                for c in cols:
+                    v = s[c]
+                    if c in ("avg_total", "p50_total", "p95_total", "min_total", "max_total", "avg_ttft"):
+                        v = round(v / 1000.0, 1)
+                    elif c == "total_time_s":
+                        v = round(v, 1)
+                    elif c == "success_rate":
+                        v = round(v, 1)
+                    row.append(v)
+                data.append(row)
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            initialfile="nvidia_bench_%s_%s.csv" % (kind, time.strftime("%Y%m%d_%H%M%S")),
+            filetypes=[(_T("CSV 文件"), "*.csv")])
+        if not path:
+            return
+        try:
+            with open(path, "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f)
+                w.writerow(names)
+                w.writerows(data)
+            self.log(_T("已导出: %s (%d 行)") % (path, len(data)))
+            messagebox.showinfo(_T("导出成功"), _T("已导出 %d 行到:\n%s") % (len(data), path))
+        except Exception as e:
+            messagebox.showerror(_T("导出失败"), str(e))
+
+    # ---------------- 队列 ----------------
+    def _drain_queue(self):
+        """队列泵。
+
+        高并发下（100+ 并发、几千上万条记录）逐条 insert 到 Treeview
+        会让 UI 彻底卡死，所以这里做两件事：
+        1) 一次 pump 批量收集记录，最后一次性插入 Treeview
+        2) 进度条/状态栏节流，最多每 200ms 更新一次
+        """
+        if not self.winfo_exists():
+            return
+        try:
+            last_ui = 0.0
+            now = time.time()
+            # 一次 pump 最多处理这么多条。真实时要的是「实时」，
+            # 所以这个值不大：处理完立刻重绘，下一个 pump 接着来。
+            budget = 60
+            used = 0
+            inserted = 0
+            while used < budget:
+                try:
+                    msg = self._q.get_nowait()
+                except queue.Empty:
+                    break
+                used += 1
+                # 每处理一条就检查一下是否需要让出 GIL
+                if used % 5 == 0:
+                    try:
+                        time.sleep(0)
+                    except Exception:
+                        pass
+                try:
+                    if msg[0] == "rec":
+                        # 单条记录：立刻插进表格并显示，实时反馈
+                        rec = msg[1]
+                        if rec is not None:
+                            self._row_seq = getattr(self, "_row_seq", 0) + 1
+                            rec["idx"] = self._row_seq
+                            self.records.append(rec)
+                            self._insert_row(rec)
+                            inserted += 1
+                        # 进度条节流更新
+                        if now - last_ui >= 0.1:
+                            self._update_progress(msg[2], msg[3])
+                            last_ui = now
+                    elif msg[0] == "batch":
+                        # 兼容旧格式
+                        for rec in (msg[1] or []):
+                            if rec is None:
+                                continue
+                            self._row_seq = getattr(self, "_row_seq", 0) + 1
+                            rec["idx"] = self._row_seq
+                            self.records.append(rec)
+                            self._insert_row(rec)
+                            inserted += 1
+                        if now - last_ui >= 0.1:
+                            self._update_progress(msg[2], msg[3])
+                            last_ui = now
+                    else:
+                        # 其它消息（models/done）立即处理
+                        self._handle_msg(msg)
+                except Exception as e:
+                    # 单条消息处理失败不能拖垮整个队列泵
+                    try:
+                        self.log(_T("处理消息出错: %s") % e)
+                        self.btn_sync.configure(state="normal")
+                        self.btn_start.configure(state="normal")
+                        self.btn_stop.configure(state="disabled")
+                        self.running = False
+                    except Exception:
+                        pass
+            if inserted:
+                # 只刷新，不自动滚动。
+                # 自动滚动每次都会触发滚动+重绘，高并发下很吃 CPU，
+                # 而且会把用户正在看的位置强行拽走。
+                try:
+                    self.update_idletasks()
+                except Exception:
+                    pass
+                # 主动让出 GIL 给网络线程，避免请求线程被饿死
+                try:
+                    time.sleep(0)
+                except Exception:
+                    pass
+            # 补一次进度更新（确保最终值准确）
+            if used:
+                self._update_progress(None, None)
+        finally:
+            # 无论是否出错都必须重新调度，否则队列泵会死掉
+            try:
+                if self.winfo_exists():
+                    # 有数据就快速轮询（16ms），保证结果实时出现；
+                    # 空闲时放慢到 100ms，别白占 CPU。
+                    qsz = self._q.qsize()
+                    delay = 16 if qsz else 100
+                    self.after(delay, self._drain_queue)
+            except Exception:
+                pass
+
+    def _insert_row(self, rec):
+        """插入一行到明细表格（实时刷新用）。
+
+        性能要点：
+        - Treeview 的 insert 很快，慢的是重绘。这里插完由调用方统一
+          update_idletasks() 触发一次重绘，不做逐行重绘。
+        - 用计数器代替 get_children()：后者是 O(n) 全量遍历，
+          每插一行就扫一遍几千行 = O(n²)，这正是卡顿的主因。
+        - 超过显示上限时删掉最早的一行，表格永远保持固定规模。
+        """
+        tree = self.tree_detail
+        try:
+            self._shown = getattr(self, "_shown", 0)
+            if self._shown >= MAX_DISPLAY_ROWS:
+                try:
+                    first = tree.get_children("")[0]
+                    tree.delete(first)
+                except Exception:
+                    pass
+                self._shown = MAX_DISPLAY_ROWS - 1
+                self._rows_capped = True
+            tag = "fail" if not rec.get("ok") else ""
+            tree.insert("", "end", values=self._detail_values(rec),
+                        tags=(tag,) if tag else ())
+            self._shown += 1
+        except Exception as e:
+            try:
+                self.log(_T("插入行失败: %s") % e)
+            except Exception:
+                pass
+
+    def _update_progress(self, done, total):
+        """更新进度条和状态栏（done 为 None 时只更新当前值）"""
+        try:
+            if done is not None and total:
+                self.progress.configure(value=done)
+                self.lbl_status.configure(text=_T("测试中: %d/%d") % (done, total))
+            else:
+                self.progress.configure(value=self.progress["value"])
+        except Exception:
+            pass
+
+    def _handle_msg(self, msg):
+        # 统一格式：(kind, payload, extra, total, run_id)
+        kind = msg[0]
+        payload = msg[1] if len(msg) > 1 else None
+        extra = msg[2] if len(msg) > 2 else None
+        total = msg[3] if len(msg) > 3 else None
+        msg_run_id = msg[4] if len(msg) > 4 else None
+        # 丢弃过期运行的数据（停止后残留的旧线程）
+        if msg_run_id is not None and msg_run_id != self.run_id:
+            return
+        if kind == "log":
+            try:
+                self.txt_log.insert("end", "[%s] %s\n" % (time.strftime("%H:%M:%S"), payload))
+                # 日志超过 500 行就把最旧的删掉，否则 Text 控件越来越重
+                if int(self.txt_log.index("end-1c").split(".")[0]) > 500:
+                    self.txt_log.delete("1.0", "101.0")
+                self.txt_log.see("end")
+            except Exception:
+                pass
+            return
+        if kind == "models":
+            if payload is None:
+                self.lbl_status.configure(text=_T("同步失败"))
+                self.btn_sync.configure(state="normal")
+                messagebox.showerror(_T("同步失败"), str(extra))
+            else:
+                # 同步结果覆盖旧的模型列表；保留仍然存在的勾选项
+                old_checked = set(self.checked)
+                self.models = payload
+                self.checked = old_checked & set(self.models)
+                self.render_models()
+                # 立即落盘，下次打开可直接开测
+                self.save_config()
+                self.lbl_status.configure(text=_T("已同步 %d 个模型") % len(payload))
+                self.btn_sync.configure(state="normal")
+                self.log(_T("同步到 %d 个模型（已保存到 %s）") % (len(payload), CONFIG_FILE))
+        elif kind == "rec":
+            # 正常路径在 _drain_queue 里已批量处理，这里只是兜底
+            rec = payload
+            if rec not in self.records:
+                self.records.append(rec)
+                self.add_detail_row(rec)
+            self._update_progress(extra, total)
+        elif kind == "done":
+            self.running = False
+            self.summary = summarize(self.records)
+            self.render_summary()
+            self.btn_start.configure(state="normal")
+            self.btn_stop.configure(state="disabled")
+            self.btn_sync.configure(state="normal")
+            self.lbl_status.configure(text=_T("完成: %d 条记录") % len(self.records))
+            self.log(_T("测试完成, %d 条记录") % len(self.records))
+            self._cleanup_proc()
+        elif kind == "fatal":
+            self.running = False
+            self.btn_start.configure(state="normal")
+            self.btn_stop.configure(state="disabled")
+            self.btn_sync.configure(state="normal")
+            self.lbl_status.configure(text=_T("压测进程出错"))
+            messagebox.showerror(_T("压测出错"), str(payload))
+            self.log(_T("压测进程出错: %s") % payload)
+            self._cleanup_proc()
+
+    def _cleanup_proc(self):
+        """清理压测进程和临时文件"""
+        try:
+            proc = self._proc
+            if proc is not None:
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                for stream in ("stdin", "stdout", "stderr"):
+                    try:
+                        s = getattr(proc, stream, None)
+                        if s is not None:
+                            s.close()
+                    except Exception:
+                        pass
+                self._proc = None
+        except Exception:
+            pass
+        try:
+            if self._stop_file and os.path.exists(self._stop_file):
+                os.remove(self._stop_file)
+            self._stop_file = None
+        except Exception:
+            pass
+
+    def on_close(self):
+        self.cancel_event.set()
+        # 杀掉压测进程，否则关窗口后它还在后台跑
+        try:
+            proc = self._proc
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        self._cleanup_proc()
+        ACTIVE_REQUESTS.close_all()   # 掐断在途请求，窗口才能立刻关掉
+        self.save_config()
+        self.save_window_state()
+        self.destroy()
+
+
+def selftest(base_url, api_key, target_model=None):
+    """命令行自检：在真实 GUI 事件循环里跑一遍同步+测试，供打包后验证。
+
+    用法: NvidiaBench.exe --selftest <base_url> <api_key> [model]
+    """
+    import io
+    import tempfile
+    buf = io.StringIO()
+    old_stdout = sys.stdout
+    sys.stdout = buf
+    app = None
+    # 自检必须使用独立的临时配置目录，绝不能污染用户的 config.json
+    # （以前这里会把手工传入的 key 写进真实配置，导致正式使用时 key 被覆盖）
+    real_config_file = CONFIG_FILE
+    real_config_dir = CONFIG_DIR
+    tmp_cfg = tempfile.mkdtemp(prefix="nvidia_bench_selftest_")
+    try:
+        globals()["CONFIG_FILE"] = os.path.join(tmp_cfg, "config.json")
+        globals()["CONFIG_DIR"] = tmp_cfg
+        app = BenchApp()
+        app.v_base.set(base_url)
+        app.v_auto_v1.set(True)
+        app.v_key.set(api_key)
+        app.update()
+        app.on_sync()
+        t0 = time.time()
+        while time.time() - t0 < 90 and _T("已同步") not in app.lbl_status.cget("text"):
+            app.update()
+            time.sleep(0.02)
+        models = list(app.models)
+        if not models:
+            raise RuntimeError(_T("同步失败: 90 秒内未拿到模型列表"))
+        if target_model and target_model not in models:
+            raise RuntimeError(_T("目标模型不在列表中: %s") % target_model)
+        chosen = {target_model} if target_model else set(models[:1])
+        app.checked = set(chosen)
+        app.render_models()
+        app.v_users.set("2")
+        app.v_per_user.set("1")
+        app.v_timeout.set("120")
+        app.v_maxtok.set("64")
+        app.v_stream.set(True)
+        app.v_skip_ns.set(True)
+        app.on_start()
+        t0 = time.time()
+        while time.time() - t0 < 180 and app.running:
+            app.update()
+            time.sleep(0.02)
+        while app.running:
+            app.update()
+            time.sleep(0.02)
+        recs = list(app.records)
+        if not recs:
+            raise RuntimeError(_T("测试未产生任何记录"))
+        ok_n = sum(1 for r in recs if r["ok"])
+        # 验证 config.json 落在 EXE 同目录，且包含模型列表
+        cfg_ok = os.path.exists(CONFIG_FILE)
+        cfg_models = 0
+        if cfg_ok:
+            try:
+                with open(CONFIG_FILE, encoding="utf-8") as f:
+                    cfg = json.load(f)
+                cfg_models = len(cfg.get("models") or [])
+            except Exception:
+                pass
+        result = {"ok": True, "models": len(models), "records": len(recs),
+                  "success": ok_n,
+                  "config_file": CONFIG_FILE,
+                  "config_exists": cfg_ok,
+                  "config_models": cfg_models,
+                  "planned_total": app.planned_requests()[4],
+                  "sample": [
+                      {"model": r["model"],
+                       "ttft_sec": round((r["ttft_ms"] or 0) / 1000.0, 3),
+                       "total_sec": round((r["total_ms"] or 0) / 1000.0, 3),
+                       "tokens": r["tokens"], "tps": round(r["tps"], 2),
+                       "error": r.get("error", "")} for r in recs[:5]]}
+    except Exception as e:
+        result = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+    finally:
+        try:
+            if app is not None:
+                app.destroy()
+        except Exception:
+            pass
+        globals()["CONFIG_FILE"] = real_config_file
+        globals()["CONFIG_DIR"] = real_config_dir
+        try:
+            shutil.rmtree(tmp_cfg, ignore_errors=True)
+        except Exception:
+            pass
+        sys.stdout = old_stdout
+    return result
+
+
+def main():
+    args = sys.argv[1:]
+    # --worker：作为压测工作进程运行（由主界面启动）
+    if args and args[0] == "--worker":
+        _worker_main()
+        return
+    # GIL 切换间隔调小：压测时几十个网络线程在跑，默认 5ms 的切换间隔
+    # 会让 UI 线程迟迟拿不到 GIL，表现为界面卡住。
+    # 调到 1ms 后 UI 线程能及时拿到 CPU，界面保持响应。
+    try:
+        sys.setswitchinterval(0.001)
+    except Exception:
+        pass
+    if args and args[0] == "--selftest":
+        base = args[1] if len(args) > 1 else ""
+        key = args[2] if len(args) > 2 else ""
+        target = args[3] if len(args) > 3 and args[3] != "--no-dialog" else None
+        no_dialog = "--no-dialog" in args
+        res = selftest(base, key, target)
+        out = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "selftest_result.json")
+        try:
+            with open(out, "w", encoding="utf-8") as f:
+                json.dump(res, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        # 写到 stderr 也不可靠（console=False），所以写文件 + 弹窗
+        try:
+            if ctypes is not None and not no_dialog:
+                ctypes.windll.user32.MessageBoxW(
+                    None,
+                    (_T("自检成功!\n模型数: %d\n记录: %d (成功 %d)\n配置: %s\n(已保存模型 %d 个)\n\n结果文件:\n%s")
+                     % (res.get("models", 0), res.get("records", 0), res.get("success", 0),
+                        res.get("config_file", "?"), res.get("config_models", 0), out))
+                    if res.get("ok") else
+                    (_T("自检失败:\n%s") % res.get("error")),
+                    _T("NvidiaBench 自检"), 0x40)
+        except Exception:
+            pass
+        return
+    app = BenchApp()
+    app.protocol("WM_DELETE_WINDOW", app.on_close)
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()

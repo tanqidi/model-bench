@@ -1,0 +1,43 @@
+# -*- coding: utf-8 -*-
+import sys
+import os
+
+if sys.version_info < (3, 8):
+    raise SystemExit("need python >= 3.8")
+
+script = os.path.abspath("model_bench.py")
+a = Analysis(
+    ["model_bench.py"],
+    pathex=[os.path.abspath(".")],
+    binaries=[],
+    datas=[("i18n_en.json", "."), ("i18n_zh.json", ".")],
+    hiddenimports=[
+        "h2", "h2.connection", "h2.config", "h2.events",
+        "hpack", "hpack.hpack", "hpack.struct", "hpack.table",
+        "hyperframe", "hyperframe.frame",
+    ],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=["matplotlib", "numpy", "pandas", "PIL", "PyQt5", "PySide6", "scipy", "pytest"],
+    noarchive=False,
+)
+pyz = PYZ(a.pure)
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name="NvidiaBench",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlement_file=None,
+)
