@@ -1456,34 +1456,27 @@ class BenchApp(tk.Tk):
         except Exception:
             geo = ""
         # 记下需要保留的状态
+        # 逐项取：某个属性不存在时只丢那一项，
+        # 不能因为一个坏字段把整份状态都弄丢（曾经踩过这个坑）。
+        state = {}
+        for _k in ("base", "key", "auto_v1", "remember", "models_path",
+                   "chat_path", "users", "per_user", "timeout", "maxtok",
+                   "effort", "stream", "skip_ns", "prompt", "random_prompt",
+                   "add_suffix", "filter", "sort_col"):
+            try:
+                state[_k] = getattr(self, "v_" + _k).get()
+            except Exception:
+                pass
         try:
-            state = {
-                "base": self.v_base.get(),
-                "key": self.v_key.get(),
-                "auto_v1": self.v_auto_v1.get(),
-                "remember": self.v_remember.get(),
-                "models_path": self.v_models_path.get(),
-                "chat_path": self.v_chat_path.get(),
-                "users": self.v_users.get(),
-                "per_user": self.v_per_user.get(),
-                "timeout": self.v_timeout.get(),
-                "maxtok": self.v_maxtok.get(),
-                "effort": self.v_effort.get(),
-                "stream": self.v_stream.get(),
-                "skip_ns": self.v_skip_ns.get(),
-                "prompt": self.v_prompt.get(),
-                "random_prompt": self.v_random_prompt.get(),
-                "add_suffix": self.v_add_suffix.get(),
-                "prompt_lib": list(self.v_prompt_lib),
-                "filter": self.v_filter.get(),
-                "sort_col": self.v_sortcol.get(),
-                "sort_target": self.v_sorttarget.get(),
-                "models": list(self.models),
-                "checked": set(self.checked),
-                "geo": geo,
-            }
+            state["prompt_lib"] = list(self.v_prompt_lib)
         except Exception:
-            state = {}
+            pass
+        try:
+            state["models"] = list(self.models)
+            state["checked"] = set(self.checked)
+        except Exception:
+            pass
+        state["geo"] = geo
 
         # 拆掉所有子控件
         for w in self.winfo_children():
@@ -1497,14 +1490,21 @@ class BenchApp(tk.Tk):
             self.build_ui()
             # 恢复状态
             for k, v in state.items():
-                if k in ("models", "checked"):
+                if k in ("models", "checked", "geo", "prompt_lib"):
                     continue
-                var = getattr(self, "v_" + k, None)
-                if var is not None:
-                    try:
+                try:
+                    var = getattr(self, "v_" + k, None)
+                    if var is not None:
                         var.set(v)
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
+            if state.get("prompt_lib"):
+                try:
+                    self.v_prompt_lib = list(state["prompt_lib"])
+                    self.txt_prompts.delete("1.0", "end")
+                    self.txt_prompts.insert("1.0", "\n".join(self.v_prompt_lib))
+                except Exception:
+                    pass
             if state.get("models"):
                 self.models = list(state["models"])
                 self.checked = set(state.get("checked") or set())
@@ -2840,6 +2840,14 @@ class BenchApp(tk.Tk):
                 state["sash"] = int(sash)
             except Exception:
                 pass
+            # 重放器「请求 Payload / 原始响应」分栏：存比例而不是绝对像素，
+            # 这样窗口尺寸变了也不会把分栏恢复到奇怪的位置。
+            try:
+                rp = getattr(self, "replayer", None)
+                if rp is not None and getattr(rp, "replay_split", None) is not None:
+                    state["replay_ratio"] = round(float(rp._current_ratio()), 4)
+            except Exception:
+                pass
             return state
         except Exception:
             return {}
@@ -2859,6 +2867,36 @@ class BenchApp(tk.Tk):
                     self.geometry("%dx%d" % (w, h))
             if "sash" in st:
                 self._restore_sash(int(st["sash"]))
+            # 重放器分栏比例：面板在 Notebook 里，初始不可见时 sashpos 取不到，
+            # 所以延后到窗口显示后再试。
+            if "replay_ratio" in st:
+                try:
+                    self._replay_ratio_pending = float(st["replay_ratio"])
+                except Exception:
+                    pass
+                self.after(300, self._restore_replay_sash)
+        except Exception:
+            pass
+
+    def _restore_replay_sash(self):
+        """恢复重放器「Payload / 原始响应」分栏的宽度比例。"""
+        ratio = getattr(self, "_replay_ratio_pending", None)
+        if ratio is None:
+            return
+        try:
+            rp = getattr(self, "replayer", None)
+            if rp is None or getattr(rp, "replay_split", None) is None:
+                return
+            split = rp.replay_split
+            width = split.winfo_width()
+            # 面板还没真正显示出来时宽度为 0，延后再试
+            if width < 100:
+                self.after(200, self._restore_replay_sash)
+                return
+            new_pos = int(max(80, min(width - 80, width * ratio)))
+            split.sashpos(0, new_pos)
+            rp._sash_ratio = ratio
+            self._replay_ratio_pending = None
         except Exception:
             pass
 
@@ -3431,12 +3469,90 @@ def replay_selftest(base, key, out_path):
     return res
 
 
+def _is_cjk(text):
+    """判断字符串里有没有中日韩字符。"""
+    return any("\u4e00" <= ch <= "\u9fff" for ch in (text or ""))
+
+
 def main():
     args = sys.argv[1:]
 
     # --worker：作为压测工作进程运行（由主界面启动）
     if args and args[0] == "--worker":
         _worker_main()
+        return
+    # --i18n-test：切语言自检（配置是否保留 + 重放器是否变英文）
+    if args and args[0] == "--i18n-test":
+        out = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])),
+                           "i18n_test_result.json")
+        try:
+            app = BenchApp()
+            app.update_idletasks()
+            app.update()
+            app.v_base.set("https://example.test/v1")
+            app.v_key.set("sk-KEEPKEY")
+            app.v_users.set("37")
+            app.v_maxtok.set("999")
+            # 先切到英文（记录英文标签），再切中文（记录中文标签）
+            set_lang("en")
+            app.v_lang.set("English")
+            app.on_change_lang()
+            for _ in range(30):
+                app.update_idletasks()
+                app.update()
+                time.sleep(0.03)
+            en_tabs = [app.replayer.nb.tab(i, "text") for i in app.replayer.nb.tabs()]
+            set_lang("zh")
+            app.v_lang.set("\u4e2d\u6587")
+            app.on_change_lang()
+            for _ in range(30):
+                app.update_idletasks()
+                app.update()
+                time.sleep(0.03)
+            # 不手动 set_lang —— 只改 v_lang 再调 on_change_lang，
+            # 模拟用户真实操作（手动 set_lang 会让 on_change_lang 短路 return）
+            app.v_lang.set("English")
+            app.on_change_lang()
+            for _ in range(30):
+                app.update_idletasks()
+                app.update()
+                time.sleep(0.03)
+            en_tabs = [app.replayer.nb.tab(i, "text") for i in app.replayer.nb.tabs()]
+            app.v_lang.set("\u4e2d\u6587")
+            app.on_change_lang()
+            for _ in range(30):
+                app.update_idletasks()
+                app.update()
+                time.sleep(0.03)
+            zh_tabs = [app.replayer.nb.tab(i, "text") for i in app.replayer.nb.tabs()]
+            res = {
+                "lang_after": get_lang(),
+                "T_send_after": _T("\u53d1\u9001\u8bf7\u6c42"),
+                "v_lang_value": app.v_lang.get(),
+                "base": app.v_base.get(),
+                "key": app.v_key.get(),
+                "users": app.v_users.get(),
+                "maxtok": app.v_maxtok.get(),
+                "zh_tabs": zh_tabs,
+                "en_tabs": en_tabs,
+            }
+            res["ok"] = (res["base"] == "https://example.test/v1"
+                         and res["key"] == "sk-KEEPKEY"
+                         and res["users"] == "37"
+                         and res["maxtok"] == "999"
+                         and res["zh_tabs"] != res["en_tabs"]
+                         and all(not _is_cjk(t) for t in res["en_tabs"])
+                         and all(_is_cjk(t) for t in res["zh_tabs"]))
+            with open(out, "w", encoding="utf-8") as f:
+                json.dump(res, f, ensure_ascii=False, indent=2)
+            app.on_close()
+        except Exception:
+            try:
+                with open(out, "w", encoding="utf-8") as f:
+                    json.dump({"ok": False, "error": str(sys.exc_info()[1])},
+                              f, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
         return
     # --layout-test：布局自检（打包后验证底部设置区没被挤没）
     if args and args[0] == "--layout-test":

@@ -26,19 +26,69 @@ import sys as _sys
 
 
 def _mb():
-    """取 model_bench 模块（惰性，避免循环 import）。"""
-    return _sys.modules.get("model_bench")
+    """取主模块（model_bench / __main__），惰性查找，避免循环 import。"""
+    m = _sys.modules.get("model_bench")
+    if m is not None:
+        return m
+    main = _sys.modules.get("__main__")
+    if main is not None and hasattr(main, "get_lang"):
+        return main
+    return None
 
 
 def _tr(text):
-    """翻译：优先用 model_bench 的 _T，拿到不到就返回原文。"""
+    """翻译界面文字。
+
+    优先问主模块的 _T（它知道当前语言和翻译表）；
+    拿不到就自己按 i18n_en.json 翻一次 —— 双保险，
+    不会出现「重放器永远是中文」的情况。
+    """
+    if not text:
+        return text
     m = _mb()
     if m is not None:
         try:
             return m._T(text)
         except Exception:
             pass
+    # 兜底：自己读翻译表
+    try:
+        lang = "zh"
+        if m is not None:
+            try:
+                lang = m.get_lang()
+            except Exception:
+                pass
+        if lang == "en":
+            return _TABLE.get(text, text)
+    except Exception:
+        pass
     return text
+
+
+def _load_table():
+    """读取 i18n_en.json（打包后在 EXE 同目录）。"""
+    global _TABLE
+    _TABLE = {}
+    try:
+        # 打包后 i18n_en.json 在 EXE 同目录（build.spec 的 datas 是 "."），
+        # 不是 PyInstaller 的临时解包目录 —— 那里只有 .py 源码。
+        if getattr(sys, "frozen", False):
+            base = os.path.dirname(os.path.abspath(sys.executable))
+        else:
+            base = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(base, "i18n_en.json")
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                _TABLE = data
+    except Exception:
+        pass
+
+
+_TABLE = {}
+_load_table()
 
 
 class ReplayerPanel(ttk.Frame):
@@ -50,6 +100,7 @@ class ReplayerPanel(ttk.Frame):
         self._q = app._q            # 复用主窗口的消息队列
         self._run_id = 0
         self._stop = threading.Event()
+        self._sash_ratio = 0.5      # 左右分栏比例（用户拖动后更新）
 
         self._build()
 
@@ -68,21 +119,20 @@ class ReplayerPanel(ttk.Frame):
     def _payload_editor(self, parent, height=6):
         """Payload 编辑器。
 
+        结构：文本框在上，操作按钮在下。
+        顶部不再放「Payload (JSON)」标签 —— 左边框标题已经是「请求 Payload」，
+        再加一行会跟右边「原始响应」对不齐，看着别扭。
+
         height 保持小值 —— 面板的 reqheight 会撑大主窗口的 Notebook，
         进而把主界面底部的「测试设置」区挤没。宁可让用户拖大，
         也不能让主窗口布局崩掉。
         """
         box = ttk.Frame(parent)
-        bar = ttk.Frame(box)
-        bar.pack(fill="x", pady=(0, 3))
-        ttk.Label(bar, text=_tr("Payload (JSON):")).pack(side="left")
-        ttk.Button(bar, text=_tr("格式化"),
-                   command=lambda: self._fmt_payload(box)).pack(side="left", padx=(8, 0))
-        ttk.Button(bar, text=_tr("重置"),
-                   command=lambda: self._reset_payload(box)).pack(side="left", padx=3)
         txt = tk.Text(box, height=height, font=("Consolas", 9), wrap="none",
                       undo=True)
         txt.pack(fill="both", expand=True)
+        # 注意：这里不放按钮。格式化/重置跟发送请求/停止一起
+        # 放在页面底部同一行，看着才整齐。
         return box, txt
 
     def _fmt_payload(self, box):
@@ -127,22 +177,23 @@ class ReplayerPanel(ttk.Frame):
         self.v_path = tk.StringVar(value="/chat/completions")
         ttk.Entry(top, textvariable=self.v_path, width=20).pack(side="left", padx=(4, 0))
 
-        pbox, self.txt_payload = self._payload_editor(f, height=5)
-        pbox.pack(fill="both", expand=True, pady=(6, 0))
+        # ===== 左右分栏：左边 Payload，右边原始响应 =====
+        # 用 PanedWindow：中间自带可拖动的分隔条，
+        # sash 位置会持久化到 config.json（和主窗口的分栏一个套路）。
+        split = ttk.PanedWindow(f, orient="horizontal")
+        split.pack(fill="both", expand=True, pady=(6, 0))
+        self.replay_split = split
 
-        btns = ttk.Frame(f)
-        btns.pack(fill="x", pady=6)
-        self.btn_send = ttk.Button(btns, text=_tr("发送请求"),
-                                   command=self.on_send)
-        self.btn_send.pack(side="left")
-        self.btn_stop = ttk.Button(btns, text=_tr("停止"), state="disabled",
-                                   command=self.on_stop)
-        self.btn_stop.pack(side="left", padx=4)
-        self.lbl_status = ttk.Label(btns, text="")
-        self.lbl_status.pack(side="left", padx=8)
+        # --- 左：Payload ---
+        left = ttk.LabelFrame(split, text=_tr("请求 Payload"), padding=(4, 4, 4, 4))
+        pbox, self.txt_payload = self._payload_editor(left, height=5)
+        pbox.pack(fill="both", expand=True)
+        self._payload_box = pbox
+        split.add(left, weight=1)
 
-        out = ttk.LabelFrame(f, text=_tr("原始响应"))
-        out.pack(fill="both", expand=True)
+        # --- 右：原始响应 ---
+        # 和左栏用一样的内边距（4px），两边的内容起始位置才对得齐
+        out = ttk.LabelFrame(split, text=_tr("原始响应"), padding=(4, 4, 4, 4))
         self.txt_resp = tk.Text(out, height=8, font=("Consolas", 9), wrap="none")
         vsb = ttk.Scrollbar(out, orient="vertical", command=self.txt_resp.yview)
         hsb = ttk.Scrollbar(out, orient="horizontal", command=self.txt_resp.xview)
@@ -152,9 +203,63 @@ class ReplayerPanel(ttk.Frame):
         hsb.grid(row=1, column=0, sticky="ew")
         out.rowconfigure(0, weight=1)
         out.columnconfigure(0, weight=1)
+        split.add(out, weight=1)
+
+        # 分隔条拖动时实时记录比例（关闭时面板可能不可见，那时 sashpos 取不到）
+        def _on_sash_drag(event=None):
+            try:
+                self._sash_ratio = self._current_ratio()
+            except Exception:
+                pass
+        try:
+            split.bind("<ButtonRelease-1>", _on_sash_drag, add="+")
+            split.bind("<Double-Button-1>", self._reset_sash, add="+")
+        except Exception:
+            pass
+
+        # ===== 底部按钮：4 个排一行 =====
+        # 格式化 / 重置（属于 Payload 编辑器）+ 发送请求 / 停止，
+        # 放在同一行，视觉上整齐，也比分成两行省空间。
+        btns = ttk.Frame(f)
+        btns.pack(fill="x", pady=(6, 0))
+        self.btn_fmt = ttk.Button(btns, text=_tr("格式化"),
+                                  command=lambda: self._fmt_payload(self._payload_box))
+        self.btn_fmt.pack(side="left")
+        self.btn_reset = ttk.Button(btns, text=_tr("重置"),
+                                    command=lambda: self._reset_payload(self._payload_box))
+        self.btn_reset.pack(side="left", padx=4)
+        ttk.Separator(btns, orient="vertical").pack(side="left", fill="y", padx=8)
+        self.btn_send = ttk.Button(btns, text=_tr("发送请求"),
+                                   command=self.on_send)
+        self.btn_send.pack(side="left")
+        self.btn_stop = ttk.Button(btns, text=_tr("停止"), state="disabled",
+                                   command=self.on_stop)
+        self.btn_stop.pack(side="left", padx=4)
+        self.lbl_status = ttk.Label(btns, text="")
+        self.lbl_status.pack(side="left", padx=10)
 
         self.txt_payload.insert("1.0", self._default_payload_text())
         return f
+
+    def _current_ratio(self):
+        """当前左右分栏的比例（0~1，左边占多少）。"""
+        try:
+            split = self.replay_split
+            total = split.winfo_width()
+            if total < 10:
+                return 0.5
+            return max(0.05, min(0.95, split.sashpos(0) / float(total)))
+        except Exception:
+            return 0.5
+
+    def _reset_sash(self, event=None):
+        """双击分隔条：恢复 50/50。"""
+        try:
+            split = self.replay_split
+            split.sashpos(0, int(split.winfo_width() / 2))
+            self._sash_ratio = 0.5
+        except Exception:
+            pass
 
     # ---------------- 子页 2：多模型对比 ----------------
     def _build_compare(self):
@@ -170,9 +275,15 @@ class ReplayerPanel(ttk.Frame):
 
         pbox, self.txt_payload2 = self._payload_editor(f, height=4)
         pbox.pack(fill="both", expand=True, pady=(6, 0))
+        self._payload_box2 = pbox
 
         btns = ttk.Frame(f)
-        btns.pack(fill="x", pady=6)
+        btns.pack(fill="x", pady=(6, 0))
+        ttk.Button(btns, text=_tr("格式化"),
+                   command=lambda: self._fmt_payload(self._payload_box2)).pack(side="left")
+        ttk.Button(btns, text=_tr("重置"),
+                   command=lambda: self._reset_payload(self._payload_box2)).pack(side="left", padx=4)
+        ttk.Separator(btns, orient="vertical").pack(side="left", fill="y", padx=8)
         self.btn_cmp = ttk.Button(btns, text=_tr("批量对比"),
                                   command=self.on_compare)
         self.btn_cmp.pack(side="left")
@@ -180,7 +291,7 @@ class ReplayerPanel(ttk.Frame):
                                     command=self.on_stop)
         self.btn_stop2.pack(side="left", padx=4)
         self.lbl_status2 = ttk.Label(btns, text="")
-        self.lbl_status2.pack(side="left", padx=8)
+        self.lbl_status2.pack(side="left", padx=10)
 
         cols = ("idx", "model", "status", "ms", "body")
         # 注意：treeview 必须直接挂在 inner 里（用 grid），
@@ -249,9 +360,15 @@ class ReplayerPanel(ttk.Frame):
 
         pbox, self.txt_payload3 = self._payload_editor(f, height=3)
         pbox.pack(fill="x", pady=(6, 0))
+        self._payload_box3 = pbox
 
         btns = ttk.Frame(f)
-        btns.pack(fill="x", pady=6)
+        btns.pack(fill="x", pady=(6, 0))
+        ttk.Button(btns, text=_tr("格式化"),
+                   command=lambda: self._fmt_payload(self._payload_box3)).pack(side="left")
+        ttk.Button(btns, text=_tr("重置"),
+                   command=lambda: self._reset_payload(self._payload_box3)).pack(side="left", padx=4)
+        ttk.Separator(btns, orient="vertical").pack(side="left", fill="y", padx=8)
         self.btn_probe = ttk.Button(btns, text=_tr("开始探测"),
                                     command=self.on_probe)
         self.btn_probe.pack(side="left")
@@ -259,7 +376,7 @@ class ReplayerPanel(ttk.Frame):
                                     command=self.on_stop)
         self.btn_stop3.pack(side="left", padx=4)
         self.lbl_status3 = ttk.Label(btns, text="")
-        self.lbl_status3.pack(side="left", padx=8)
+        self.lbl_status3.pack(side="left", padx=10)
 
         cols = ("field", "value", "status", "verdict", "body")
         # 同上：treeview 直接挂 inner

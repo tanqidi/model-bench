@@ -254,5 +254,7 @@
   "复制 ▾": "Copy ▾",
   "模型响应": "Model Response",
   "提示词": "Prompt",
-  "全部": "All"
+  "全部": "All",
+  "请求 Payload": "Request Payload",
+  "格式: 字段名 = 值\n（值为 JSON 字面量）": "Format: field = value\n(value is a JSON literal)"
 }
