@@ -24,6 +24,16 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 
+# 请求重放器核心（Burp Replayer 式）
+try:
+    import replayer as RP
+except Exception:      # 打包/路径异常时不阻塞主功能
+    RP = None
+try:
+    from replayer_ui import ReplayerPanel
+except Exception:
+    ReplayerPanel = None
+
 try:
     import ctypes
 except Exception:
@@ -1383,6 +1393,12 @@ class BenchApp(tk.Tk):
         self.checked &= set(self.models)
         self.render_models()
         self.update_calc_label()
+        # 重放器的模型下拉框也要填上缓存的模型
+        if getattr(self, "replayer", None) is not None:
+            try:
+                self.replayer._reload_models()
+            except Exception:
+                pass
         # 状态栏不提示（没必要），详细信息写日志就行
         try:
             self.log(_T("从 %s 恢复 %d 个模型，已选 %d 个")
@@ -1573,6 +1589,12 @@ class BenchApp(tk.Tk):
         self.cb_lang.pack(side="left")
         self.cb_lang.bind("<<ComboboxSelected>>", lambda e: self.on_change_lang())
 
+        # ===== 底部测试设置 =====
+        # 注意：必须先用 side="bottom" 占住底部，再 pack 上面 expand=True 的主区。
+        # 否则主区（expand=True）会先抢走全部空间，把底部设置区挤成 0 高度。
+        bot = ttk.LabelFrame(self, text=_T("测试设置（模拟用户行为）"))
+        bot.pack(side="bottom", fill="x", padx=10, pady=(4, 10))
+
         # ===== 主区：左模型 / 右结果 =====
         main = ttk.PanedWindow(self, orient="horizontal")
         main.pack(fill="both", expand=True, padx=10, pady=6)
@@ -1686,12 +1708,23 @@ class BenchApp(tk.Tk):
         self.txt_log = tk.Text(f3, height=10, font=("Consolas", 9))
         self.txt_log.pack(fill="both", expand=True)
         nb.add(f3, text=_T("日志"))
+
+        # 请求重放器（Burp Replayer 式）
+        self.replayer = None
+        if ReplayerPanel is not None:
+            try:
+                self.replayer = ReplayerPanel(nb, self)
+                nb.add(self.replayer, text=_T("请求重放器"))
+            except Exception as e:
+                self.replayer = None
+                try:
+                    self.log(_T("重放器初始化失败: %s") % e)
+                except Exception:
+                    pass
+
         self.nb = nb
         main.add(right, weight=3)
 
-        # ===== 底部测试设置 =====
-        bot = ttk.LabelFrame(self, text=_T("测试设置（模拟用户行为）"))
-        bot.pack(fill="x", padx=10, pady=(4, 10))
         self.v_users = tk.StringVar(value="50")
         self.v_per_user = tk.StringVar(value="50")
         self.v_timeout = tk.StringVar(value="30")
@@ -2097,6 +2130,21 @@ class BenchApp(tk.Tk):
 
     def base_url(self):
         return normalize_base(self.v_base.get(), self.v_auto_v1.get())
+
+    # ---------------- 重放器辅助 ----------------
+    def _proxy_opener_for_replay(self):
+        """重放器复用主窗口的代理配置。"""
+        try:
+            return _proxy_opener()
+        except Exception:
+            return None
+
+    def _ssl_context_for_replay(self):
+        """重放器复用主窗口的 SSL 设置（忽略证书时用）。"""
+        try:
+            return _ssl_context()
+        except Exception:
+            return None
 
     # ---------------- 同步模型 ----------------
     def on_sync(self):
@@ -2973,6 +3021,14 @@ class BenchApp(tk.Tk):
     def _handle_msg(self, msg):
         # 统一格式：(kind, payload, extra, total, run_id)
         kind = msg[0]
+        # 重放器消息格式不同（自己带 run_id），先转给重放器处理
+        if kind and kind.startswith("replay_"):
+            try:
+                if self.replayer is not None:
+                    self.replayer.handle_msg(kind, *msg[1:])
+            except Exception:
+                pass
+            return
         payload = msg[1] if len(msg) > 1 else None
         extra = msg[2] if len(msg) > 2 else None
         total = msg[3] if len(msg) > 3 else None
@@ -3005,6 +3061,12 @@ class BenchApp(tk.Tk):
                 self.save_config()
                 self.lbl_status.configure(text=_T("已同步 %d 个模型") % len(payload))
                 self.btn_sync.configure(state="normal")
+                # 重放器的模型下拉框同步更新
+                if self.replayer is not None:
+                    try:
+                        self.replayer._reload_models()
+                    except Exception:
+                        pass
                 self.log(_T("同步到 %d 个模型（已保存到 %s）") % (len(payload), CONFIG_FILE))
         elif kind == "rec":
             # 正常路径在 _drain_queue 里已批量处理，这里只是兜底
@@ -3182,11 +3244,123 @@ def selftest(base_url, api_key, target_model=None):
     return result
 
 
+def replay_selftest(base, key, out_path):
+    """重放器自检（打包后验证用）。
+
+    测三件事：
+      1. 单次重放能拿到原始响应
+      2. 字段探测能定位 4xx 字段
+      3. 多模型对比能跑完
+    """
+    import replayer as _RP
+    url = base.rstrip("/") + "/chat/completions"
+    res = {}
+
+    # 1) 单次重放
+    p1 = {"model": "model-a", "messages": [{"role": "user", "content": "hi"}]}
+    r1 = _RP.send_raw(url, key, p1, timeout=20)
+    res["single_status"] = r1.get("status")
+    res["single_has_body"] = bool(r1.get("body"))
+
+    # 2) 字段探测
+    base_payload = {"model": "model-a",
+                    "messages": [{"role": "user", "content": "hi"}]}
+    probe = _RP.FieldProbe(url, key, "model-a", base_payload, timeout=20)
+    cands = [("reasoning_effort", "max"), ("temperature", 0.7),
+             ("top_p", 1.0), ("logprobs", True), ("tool_choice", "auto"),
+             ("metadata", {"a": 1})]
+    out = probe.run(cands)
+    res["base_status"] = out.get("base_status")
+    res["bad_fields"] = out.get("bad_fields")
+    res["probe_count"] = len(out.get("results") or [])
+
+    # 3) 多模型对比
+    cmp_res = []
+    for m in ("model-a", "model-b", "model-c"):
+        payload = _RP.build_payload(base_payload, m)
+        rr = _RP.send_raw(url, key, payload, timeout=20)
+        cmp_res.append({"model": m, "status": rr.get("status")})
+    res["compare"] = cmp_res
+
+    res["ok"] = (res.get("single_status") == 200
+                 and res.get("base_status") == 200
+                 and set(res.get("bad_fields") or []) ==
+                     {"reasoning_effort", "logprobs", "tool_choice", "metadata"}
+                 and len(cmp_res) == 3)
+    try:
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(res, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+    return res
+
+
 def main():
     args = sys.argv[1:]
+
     # --worker：作为压测工作进程运行（由主界面启动）
     if args and args[0] == "--worker":
         _worker_main()
+        return
+    # --layout-test：布局自检（打包后验证底部设置区没被挤没）
+    if args and args[0] == "--layout-test":
+        out = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])),
+                           "layout_test_result.json")
+        try:
+            app = BenchApp()
+            app.update_idletasks()
+            app.update()
+
+            def find_by_text(root, target):
+                for ch in root.winfo_children():
+                    try:
+                        if ch.cget("text") == target:
+                            return ch
+                    except Exception:
+                        pass
+                    r = find_by_text(ch, target)
+                    if r is not None:
+                        return r
+                return None
+
+            bot = find_by_text(app, _T("测试设置（模拟用户行为）"))
+            start = find_by_text(app, _T("开始测试"))
+            res = {
+                "window": "%dx%d" % (app.winfo_width(), app.winfo_height()),
+                "bot_y": bot.winfo_y() if bot else -1,
+                "bot_h": bot.winfo_height() if bot else -1,
+                "start_btn_h": start.winfo_height() if start else -1,
+                "has_replayer": getattr(app, "replayer", None) is not None,
+                "tabs": [app.nb.tab(i, "text") for i in app.nb.tabs()],
+            }
+            res["ok"] = (res["bot_h"] > 100 and res["start_btn_h"] > 10
+                         and res["has_replayer"])
+            with open(out, "w", encoding="utf-8") as f:
+                json.dump(res, f, ensure_ascii=False, indent=2)
+            app.on_close()
+        except Exception:
+            try:
+                with open(out, "w", encoding="utf-8") as f:
+                    json.dump({"ok": False, "error": str(sys.exc_info()[1])},
+                              f, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+        return
+    # --replay-test：重放器自检（打包后验证用）
+    if args and args[0] == "--replay-test":
+        base = args[1] if len(args) > 1 else ""
+        key = args[2] if len(args) > 2 else ""
+        out = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])),
+                           "replay_test_result.json")
+        try:
+            replay_selftest(base, key, out)
+        except Exception:
+            try:
+                with open(out, "w", encoding="utf-8") as f:
+                    json.dump({"ok": False, "error": str(sys.exc_info()[1])},
+                              f, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
         return
     # GIL 切换间隔调小：压测时几十个网络线程在跑，默认 5ms 的切换间隔
     # 会让 UI 线程迟迟拿不到 GIL，表现为界面卡住。

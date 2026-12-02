@@ -15,6 +15,8 @@ a = Analysis(
         "h2", "h2.connection", "h2.config", "h2.events",
         "hpack", "hpack.hpack", "hpack.struct", "hpack.table",
         "hyperframe", "hyperframe.frame",
+        # 请求重放器
+        "replayer", "replayer_ui",
     ],
     hookspath=[],
     hooksconfig={},

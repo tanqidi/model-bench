@@ -20,6 +20,7 @@
 | 看稳定性 | 每次请求一行：TTFT、总耗时、tok/s、状态码 |
 | 反复测 | 地址 / Key / 模型 / 参数全部持久化 |
 | 抓包排查 | 支持 HTTP / HTTPS 代理（含 HTTP/2 上游） |
+| 试字段 | **请求重放器**：手改 payload 单发 / 多模型对比 / 逐字段探测定位 400·422 |
 
 ---
 
@@ -58,6 +59,66 @@
 ![代理配置](3.png)
 
 *需要抓包排查时，点「代理配置」填入代理地址，所有请求都会走代理。抓包代理会替换证书，所以要勾上「忽略 SSL 证书错误」。HTTPS 上游走 HTTP/2 已自动适配。*
+
+---
+
+## 请求重放器（Burp Replayer 式）
+
+右侧新增 **请求重放器** 标签页，用来手工试探网关到底支持哪些请求字段。
+三个子页：
+
+### 1. 单次重放
+
+手写一份 JSON payload，点「发送请求」，下方直接显示**原始响应**：
+HTTP 状态码 + 全部响应头 + 响应体（JSON 自动缩进美化，内容一字不改）。
+
+- 顶部选模型、填请求路径（默认 `/chat/completions`）
+- 「格式化」把 JSON 排版整齐，「重置」恢复默认模板
+- 响应区双击表格行可看完整原始响应
+
+### 2. 多模型对比
+
+一份 payload 同时打多个模型，横向对比状态码和响应内容。
+模型列表每行一个，或用空格 / 逗号分隔；也可以点「用已勾选模型」直接取左侧勾选的结果。
+
+- 200 绿字、4xx/5xx 红字，一眼看出哪些模型不支持
+- 双击某行弹出完整原始响应
+
+### 3. 字段探测
+
+**这是定位「哪个字段导致 400 / 422」的核心功能。**
+
+做法：
+
+1. 先用**最小 payload**（只留 `model` + `messages`）跑一次，记下基准状态码
+2. 每行只往 payload 里**加一个字段**，各跑一次
+3. 基准正常（2xx）时：加了某字段变成 4xx/5xx → **该字段有问题**
+4. 基准本身就不正常（比如模型上游挂了）时：改为看状态码有没有**变化**，标为「状态变化」
+
+候选字段区每行一条，格式 `字段名 = JSON值`：
+
+```
+reasoning_effort = "max"
+temperature = 0.7
+response_format = {"type": "json_object"}
+stream_options = {"include_usage": true}
+```
+
+默认给了 28 个常见扩展参数（`temperature` / `top_p` / `top_k` / `seed` / `stop` /
+`presence_penalty` / `frequency_penalty` / `logprobs` / `top_logprobs` /
+`reasoning_effort` / `response_format` / `tools` / `tool_choice` /
+`parallel_tool_calls` / `stream_options` / `user` / `metadata` / `store` /
+`service_tier` / `modalities` 等），可以随便增删改。
+
+结果表：字段 / 值 / 状态码 / 判定（正常·异常·状态变化·同基准）/ 响应原文。
+跑完状态栏直接给出结论，例如：
+
+```
+完成。异常字段: stream_options
+```
+
+> **实测参考**：在 Sub2API 网关上对 `minimaxai/minimax-m3.1-flash` 逐字段探测，
+> 20 个候选字段里只有 `stream_options` 会导致 500。
 
 ---
 
