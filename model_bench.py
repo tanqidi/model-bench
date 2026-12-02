@@ -966,7 +966,11 @@ def _open_cancellable(url, body, headers, timeout):
 
 
 def _read_sse(conn, timeout, url=""):
-    """逐行读取 SSE，返回 (首字延迟ms, 总耗时ms, 文本, usage_tokens)"""
+    """逐行读取 SSE。
+
+    返回 (首字延迟ms, 总耗时ms, 文本, usage_tokens, reasoning_only, 原始SSE文本)
+    最后一项是服务端返回的原始文本（截断到 64KB），供详情弹窗展示。
+    """
     t0 = time.perf_counter()
     ttft = None
     text_parts = []
@@ -982,11 +986,17 @@ def _read_sse(conn, timeout, url=""):
             err_body = ""
         raise HttpStatusError(resp.status, resp.reason, err_body)
     first_chunk = True
+    raw_lines = []
+    raw_len = 0
     while True:
         raw_line = resp.readline()
         if not raw_line:
             break
         line = raw_line.decode("utf-8", "replace").strip()
+        # 留档原始 SSE 行（限 64KB）
+        if raw_len < 65536:
+            raw_lines.append(line)
+            raw_len += len(line) + 1
         if not line or not line.startswith("data:"):
             continue
         chunk = line[5:].strip()
@@ -1018,7 +1028,8 @@ def _read_sse(conn, timeout, url=""):
         # 只输出了思考链（没来得及给正式回答），也要展示出来
         text_parts.append("".join(reasoning_parts))
         reasoning_only = True
-    return ttft, total, "".join(text_parts), tokens, reasoning_only
+    return (ttft, total, "".join(text_parts), tokens, reasoning_only,
+            "\n".join(raw_lines))
 
 
 def chat_once(base_url, api_key, model, prompt, chat_path="/chat/completions",
@@ -1042,6 +1053,13 @@ def chat_once(base_url, api_key, model, prompt, chat_path="/chat/completions",
     tokens = 0
     text_parts = []
     reasoning_only = False
+    # 原始数据留档：请求体 + 服务端返回的原始文本（给详情弹窗的
+    # 「原始 Payload」「原始响应」标签页用，纯展示，不做任何改写）
+    raw_request = json.dumps(payload, ensure_ascii=False, indent=2)
+    raw_response = ""
+    # 原始数据留档大小上限：压测可能有上万条记录，
+    # 每条带 64KB 原始响应会让 IPC 流量爆掉。截断到 8KB 足够看清结构。
+    RAW_LIMIT = 8192
     t0 = time.perf_counter()
     try:
         if use_stream:
@@ -1051,8 +1069,10 @@ def chat_once(base_url, api_key, model, prompt, chat_path="/chat/completions",
                                          headers=_auth_headers(api_key, stream=True), method="POST")
             conn = _open_cancellable(url, data, _auth_headers(api_key, stream=True), timeout)
             try:
-                ttft, total, text, tokens, reasoning_only = _read_sse(conn, timeout, url)
+                (ttft, total, text, tokens, reasoning_only,
+                 sse_raw) = _read_sse(conn, timeout, url)
                 text_parts.append(text)
+                raw_response = sse_raw[:RAW_LIMIT]
             finally:
                 try:
                     ACTIVE_REQUESTS.discard(conn)
@@ -1067,6 +1087,7 @@ def chat_once(base_url, api_key, model, prompt, chat_path="/chat/completions",
         else:
             status, raw, _ = http_request(url, api_key, "POST", payload, timeout=timeout)
             total = (time.perf_counter() - t0) * 1000.0
+            raw_response = raw.decode("utf-8", "replace")[:RAW_LIMIT]
             obj = json.loads(raw.decode("utf-8", "replace"))
             usage = obj.get("usage") or {}
             tokens = int(usage.get("completion_tokens") or 0)
@@ -1090,18 +1111,21 @@ def chat_once(base_url, api_key, model, prompt, chat_path="/chat/completions",
         code = getattr(e, "code", None) or getattr(e, "status", None)
         return {"model": model, "ok": False, "error": err,
                 "total_ms": (time.perf_counter() - t0) * 1000.0, "ttft_ms": None,
-                "tokens": 0, "tps": 0.0, "status": code, "response": ""}
+                "tokens": 0, "tps": 0.0, "status": code, "response": "",
+                "raw_request": raw_request, "raw_response": err[:RAW_LIMIT]}
     except Exception as e:
         # 原始异常信息
         return {"model": model, "ok": False, "error": str(e),
                 "total_ms": (time.perf_counter() - t0) * 1000.0, "ttft_ms": None,
-                "tokens": 0, "tps": 0.0, "status": None, "response": ""}
+                "tokens": 0, "tps": 0.0, "status": None, "response": "",
+                "raw_request": raw_request, "raw_response": ""}
 
     tps = (tokens / (total / 1000.0)) if (total and tokens) else 0.0
     return {"model": model, "ok": True, "error": "", "total_ms": total,
             "ttft_ms": ttft, "tokens": tokens, "tps": tps, "status": 200,
             "response": "".join(text_parts),
-            "reasoning_only": reasoning_only}
+            "reasoning_only": reasoning_only,
+            "raw_request": raw_request, "raw_response": raw_response}
 
 
 def fmt_sec(ms, empty=""):
@@ -2506,7 +2530,13 @@ class BenchApp(tk.Tk):
 
     # ---------------- 排序 ----------------
     def on_detail_dbl(self, event):
-        """双击明细行：查看该次请求完整信息 + 模型返回的响应内容"""
+        """双击明细行：查看该次请求完整信息。
+
+        弹窗分三个标签页，可用左右按钮切换：
+          概览       —— 本次提示词 + 模型响应内容 + 各项指标
+          原始 Payload —— 实际发出去的请求体（JSON 原文）
+          原始响应    —— 服务端返回的原始文本（不加工）
+        """
         row = self.tree_detail.identify_row(event.y)
         if not row:
             return
@@ -2517,6 +2547,11 @@ class BenchApp(tk.Tk):
         rec = next((r for r in self.records if r.get("idx") == idx), None)
         if not rec:
             return
+        self.show_detail_window(rec)
+
+    def show_detail_window(self, rec):
+        """打开请求详情弹窗（标签页可左右切换）。"""
+        idx = rec.get("idx")
         info = (_T("模型: %s\n序号: %s\n首字延迟: %s 秒\n总耗时: %s 秒\n输出tokens: %s\n"
                    "速度: %.2f tok/s\n思考强度: %s\n状态: %s")
                 % (rec["model"], rec.get("idx"),
@@ -2527,30 +2562,49 @@ class BenchApp(tk.Tk):
         prompt_text = rec.get("prompt_used", "")
         response_text = rec.get("response", "") or ""
         error_text = rec.get("error", "") or ""
+        raw_request = rec.get("raw_request", "") or ""
+        raw_response = rec.get("raw_response", "") or ""
 
         win = tk.Toplevel(self)
         win.title(_T("请求详情 #%s - %s") % (idx, rec["model"]))
-        win.minsize(520, 360)
-        self._center_dialog(win, 760, 620)
+        win.minsize(560, 400)
+        self._center_dialog(win, 820, 640)
 
-        # --- 顶部：请求信息 ---
-        top = ttk.Frame(win)
-        top.pack(fill="x", padx=10, pady=(10, 4))
-        tinfo = tk.Text(top, height=8, wrap="word", font=("Consolas", 10),
+        # --- 标签页容器 ---
+        nb = ttk.Notebook(win)
+        nb.pack(fill="both", expand=True, padx=10, pady=(10, 4))
+
+        def mk_text(parent, font, wrap="none", height=10):
+            """带纵横滚动条的只读文本框。"""
+            box = ttk.Frame(parent)
+            t = tk.Text(box, font=font, wrap=wrap, height=height)
+            v = ttk.Scrollbar(box, orient="vertical", command=t.yview)
+            h = ttk.Scrollbar(box, orient="horizontal", command=t.xview)
+            t.configure(yscrollcommand=v.set, xscrollcommand=h.set)
+            t.grid(row=0, column=0, sticky="nsew")
+            v.grid(row=0, column=1, sticky="ns")
+            h.grid(row=1, column=0, sticky="ew")
+            box.rowconfigure(0, weight=1)
+            box.columnconfigure(0, weight=1)
+            return box, t
+
+        # ===== 标签 1：概览 =====
+        tab1 = ttk.Frame(nb)
+        nb.add(tab1, text=_T("概览"))
+
+        tinfo = tk.Text(tab1, height=6, wrap="word", font=("Consolas", 10),
                         relief="flat", background="#f5f5f5")
-        tinfo.pack(fill="x")
+        tinfo.pack(fill="x", padx=4, pady=(4, 2))
         tinfo.insert("1.0", info)
         tinfo.configure(state="disabled")
 
-        # --- 中部：本次提示词 ---
-        mid = ttk.LabelFrame(win, text=_T("本次提示词"))
-        mid.pack(fill="x", padx=10, pady=4)
+        mid = ttk.LabelFrame(tab1, text=_T("本次提示词"))
+        mid.pack(fill="x", padx=4, pady=2)
         tprompt = tk.Text(mid, height=3, wrap="word", font=("Microsoft YaHei UI", 10))
         tprompt.pack(fill="x", padx=4, pady=4)
         tprompt.insert("1.0", prompt_text or _T("(无)"))
         tprompt.configure(state="disabled")
 
-        # --- 下部：模型响应内容 ---
         if response_text.strip():
             box_title = _T("模型响应内容")
             if rec.get("reasoning_only"):
@@ -2559,8 +2613,8 @@ class BenchApp(tk.Tk):
             box_title = _T("错误信息")
         else:
             box_title = _T("模型响应内容（空）")
-        resp_frame = ttk.LabelFrame(win, text=box_title)
-        resp_frame.pack(fill="both", expand=True, padx=10, pady=4)
+        resp_frame = ttk.LabelFrame(tab1, text=box_title)
+        resp_frame.pack(fill="both", expand=True, padx=4, pady=2)
         tresp = tk.Text(resp_frame, wrap="word", font=("Microsoft YaHei UI", 10))
         tresp.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=4)
         vsb = ttk.Scrollbar(resp_frame, orient="vertical", command=tresp.yview)
@@ -2575,17 +2629,99 @@ class BenchApp(tk.Tk):
             tresp.insert("1.0", _T("(本次请求没有返回内容)"))
         tresp.configure(state="disabled")
 
-        # --- 底部按钮 ---
+        # ===== 标签 2：原始 Payload =====
+        tab2 = ttk.Frame(nb)
+        nb.add(tab2, text=_T("原始请求"))
+        # wrap="word"：长 JSON 行自动折行，不用拖横向滚动条
+        pbox, tpay = mk_text(tab2, ("Consolas", 10), wrap="word")
+        pbox.pack(fill="both", expand=True, padx=4, pady=4)
+        if raw_request:
+            tpay.insert("1.0", raw_request)
+        else:
+            tpay.insert("1.0", _T("(本次记录没有保存原始请求体)"))
+        tpay.configure(state="disabled")
+
+        # ===== 标签 3：原始响应 =====
+        tab3 = ttk.Frame(nb)
+        nb.add(tab3, text=_T("原始响应"))
+        rbox, traw = mk_text(tab3, ("Consolas", 10), wrap="word")
+        rbox.pack(fill="both", expand=True, padx=4, pady=4)
+        if raw_response:
+            traw.insert("1.0", raw_response)
+        elif error_text.strip():
+            traw.insert("1.0", error_text)
+        elif response_text.strip():
+            traw.insert("1.0", response_text)
+        else:
+            traw.insert("1.0", _T("(本次请求没有返回内容)"))
+        traw.configure(state="disabled")
+
+        # --- 底部：左侧翻页，右侧复制/关闭 ---
         btns = ttk.Frame(win)
-        btns.pack(fill="x", padx=10, pady=(0, 10))
-        ttk.Button(btns, text=_T("复制响应"), command=lambda: self.copy_to_clipboard(
-            response_text or error_text)).pack(side="left", padx=2)
-        ttk.Button(btns, text=_T("复制提示词"), command=lambda: self.copy_to_clipboard(
-            prompt_text)).pack(side="left", padx=2)
-        ttk.Button(btns, text=_T("复制全部"), command=lambda: self.copy_to_clipboard(
-            info + _T("\n\n[提示词]\n") + prompt_text + _T("\n\n[响应]\n") +
-            (response_text or error_text))).pack(side="left", padx=2)
-        ttk.Button(btns, text=_T("关闭"), command=win.destroy).pack(side="right", padx=2)
+        btns.pack(fill="x", padx=10, pady=(4, 10))
+        # 顶部分隔线，视觉上把内容区和操作区分开
+        ttk.Separator(win, orient="horizontal").pack(fill="x", padx=10,
+                                                      before=btns)
+
+        def switch(delta):
+            """切换标签页（左右）。"""
+            cur = nb.index(nb.select())
+            nxt = (cur + delta) % len(nb.tabs())
+            nb.select(nb.tabs()[nxt])
+
+        # --- 左：翻页 ---
+        left_grp = ttk.Frame(btns)
+        left_grp.pack(side="left")
+        ttk.Button(left_grp, text=_T("◀ 上一页"), width=10,
+                   command=lambda: switch(-1)).pack(side="left")
+        ttk.Button(left_grp, text=_T("下一页 ▶"), width=10,
+                   command=lambda: switch(1)).pack(side="left", padx=(6, 0))
+        page_lbl = ttk.Label(left_grp, text="")
+        page_lbl.pack(side="left", padx=(10, 0))
+
+        def update_page():
+            try:
+                page_lbl.configure(
+                    text=_T("第 %d / %d 页") % (nb.index(nb.select()) + 1,
+                                                len(nb.tabs())))
+            except Exception:
+                pass
+        update_page()
+        nb.bind("<<NotebookTabChanged>>", lambda e: update_page())
+        # 键盘左右方向键切换
+        win.bind("<Left>", lambda e: switch(-1))
+        win.bind("<Right>", lambda e: switch(1))
+
+        # --- 右：复制 + 关闭 ---
+        right_grp = ttk.Frame(btns)
+        right_grp.pack(side="right")
+        ttk.Button(right_grp, text=_T("关闭"), width=8,
+                   command=win.destroy).pack(side="right")
+        # 复制用下拉菜单：4 种复制目标挤成一排太乱
+        mcopy = tk.Menubutton(right_grp, text=_T("复制 ▾"), width=8,
+                               relief="raised")
+        mcopy.pack(side="right", padx=(0, 6))
+        mcopy.menu = tk.Menu(mcopy, tearoff=0)
+        mcopy.menu.add_command(
+            label=_T("原始请求"), command=lambda: self.copy_to_clipboard(raw_request))
+        mcopy.menu.add_command(
+            label=_T("原始响应"), command=lambda: self.copy_to_clipboard(
+                raw_response or error_text or response_text))
+        mcopy.menu.add_separator()
+        mcopy.menu.add_command(
+            label=_T("模型响应"), command=lambda: self.copy_to_clipboard(
+                response_text or error_text))
+        mcopy.menu.add_command(
+            label=_T("提示词"), command=lambda: self.copy_to_clipboard(prompt_text))
+        mcopy.menu.add_command(
+            label=_T("全部"), command=lambda: self.copy_to_clipboard(
+                info + _T("\n\n[提示词]\n") + prompt_text + _T("\n\n[响应]\n") +
+                (response_text or error_text) + _T("\n\n[原始请求]\n") +
+                raw_request + _T("\n\n[原始响应]\n") +
+                (raw_response or error_text)))
+        # 把菜单挂上（Menubutton 需要手动关联）
+        mcopy.config(menu=mcopy.menu)
+
 
     def copy_to_clipboard(self, text):
         """复制文本到剪贴板"""

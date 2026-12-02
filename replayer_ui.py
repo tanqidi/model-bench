@@ -294,6 +294,7 @@ class ReplayerPanel(ttk.Frame):
     #  辅助
     # ------------------------------------------------------------------ #
     def _reload_models(self):
+        """刷新模型列表到两个下拉框。"""
         models = list(self.app.models)
         vals = models or []
         self.cb_model["values"] = vals

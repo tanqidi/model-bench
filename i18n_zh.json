@@ -242,5 +242,17 @@
   "请选择模型": "Select a model",
   "没有候选字段": "No candidate fields",
   "同基准": "Same as base",
-  "完成。状态变化的字段: %s（基准 HTTP %s 非正常，仅作参考）": "Done. Fields with changed status: %s (baseline HTTP %s not OK, for reference only)"
+  "完成。状态变化的字段: %s（基准 HTTP %s 非正常，仅作参考）": "Done. Fields with changed status: %s (baseline HTTP %s not OK, for reference only)",
+  "◀ 上一页": "◀ Prev",
+  "下一页 ▶": "Next ▶",
+  "第 %d / %d 页": "Page %d / %d",
+  "原始 Payload": "Raw Payload",
+  "复制原始 Payload": "Copy Raw Payload",
+  "复制原始响应": "Copy Raw Response",
+  "(本次记录没有保存原始请求体)": "(no raw request body saved for this record)",
+  "原始请求": "Raw Request",
+  "复制 ▾": "Copy ▾",
+  "模型响应": "Model Response",
+  "提示词": "Prompt",
+  "全部": "All"
 }
