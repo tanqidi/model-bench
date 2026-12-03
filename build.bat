@@ -100,6 +100,6 @@ pause
 exit /b 1
 
 :fail_deploy
-echo [ERROR] Deploy to Desktop failed.
+echo [ERROR] Deploy to source folder failed.
 pause
 exit /b 1

@@ -26,7 +26,7 @@
 
 ## 快速开始
 
-1. 双击 `模型测速工具.exe`
+1. 双击 `model-bench.exe`
 2. 填 **Sub2API 地址** 和 **API Key**
    （勾「自动补 /v1」则地址末尾不用自己写 `/v1`）
 3. 点 **同步模型** → 左侧出现全部模型
@@ -44,13 +44,13 @@
 
 ### 测试结果
 
-![测试结果](1.png)
+![测试结果](images/1.png)
 
 *左侧是网关提供的全部模型（自动标注类型：对话 / 多模态 / 推理 / Embedding / Safety），勾选要测的即可。右侧「请求明细」逐条实时刷新 —— 序号、模型、首字延迟、总耗时、输出 tokens、速度、状态码、错误，点任意列标题即可排序。底部绿色进度条实时显示进度。*
 
 ### 双击查看请求详情
 
-![请求详情](2.png)
+![请求详情](images/2.png)
 
 *双击明细任意一行，弹出这次请求的完整信息。弹窗分三个标签页，可用左下角的
 「◀ 上一页 / 下一页 ▶」按钮或键盘左右方向键切换：*
@@ -67,11 +67,39 @@
 
 ### 代理配置（抓包用）
 
-![代理配置](3.png)
+![代理配置](images/3.png)
 
 *需要抓包排查时，点「代理配置」填入代理地址，所有请求都会走代理。抓包代理会替换证书，所以要勾上「忽略 SSL 证书错误」。HTTPS 上游走 HTTP/2 已自动适配。*
 
+
+### 请求重放器：单次重放
+
+![请求重放器](images/4.png)
+
+*左边 **请求 Payload** 是可编辑的 JSON，右边 **原始响应** 直接呈现服务端返回的原文（状态码 + 全部响应头 + 响应体，内容一字不改）。*
+*顶部选模型、填 **测试路径**、选 **格式**（Chat Completions / Responses API）。*
+*底部四个按钮：格式化 / 重置 / 发送请求 / 停止，右侧实时显示 HTTP 状态码和耗时。*
+
 ---
+
+## API 格式：Chat Completions / Responses API
+
+顶部 **测试路径** 右边的 **格式** 下拉框可以在两种 OpenAI 兼容格式之间切换：
+
+| | OpenAI (Chat Completions) | OpenAI (Responses API) |
+|---|---|---|
+| 路径 | `/chat/completions` | `/responses` |
+| 提示词字段 | `messages: [{role, content}]` | `input: [{role, content}]` |
+| token 上限 | `max_tokens` | `max_output_tokens` |
+| 响应内容 | `choices[0].message.content` | `output[]` 里 `type=message` → `content[].text` |
+| 思考链 | `message.reasoning_content` | `output[]` 里 `type=reasoning` → `summary[].text` |
+| token 统计 | `usage.completion_tokens` | `usage.output_tokens` |
+| 流式事件 | `choices[0].delta.content` | `response.output_text.delta` |
+
+- 切换格式时 **测试路径自动跟随**（如果你手动改过路径或用了自定义路径，则保留你的值不被覆盖）
+- 请求重放器里切换格式时，Payload 会同步转换 `messages` ↔ `input`、`max_tokens` ↔ `max_output_tokens`，
+  **你自己写的其它字段一个不动**
+- 两种格式都已在真实网关上验证过，并发压测也可以用
 
 ## 请求重放器（Burp Replayer 式）
 
@@ -93,6 +121,11 @@ HTTP 状态码 + 全部响应头 + 响应体（JSON 自动缩进美化，内容�
 
 ### 2. 多模型对比
 
+> **暂未开放**：下面两个子页的代码已经写好了，但目前**灰显禁用**（点不动）。
+> 代码没删，以后要用把 `replayer_ui.py` 里的 `state="disabled"` 改回 `state="normal"` 就行。
+
+
+
 一份 payload 同时打多个模型，横向对比状态码和响应内容。
 模型列表每行一个，或用空格 / 逗号分隔；也可以点「用已勾选模型」直接取左侧勾选的结果。
 
@@ -100,6 +133,11 @@ HTTP 状态码 + 全部响应头 + 响应体（JSON 自动缩进美化，内容�
 - 双击某行弹出完整原始响应
 
 ### 3. 字段探测
+
+> **暂未开放**：下面两个子页的代码已经写好了，但目前**灰显禁用**（点不动）。
+> 代码没删，以后要用把 `replayer_ui.py` 里的 `state="disabled"` 改回 `state="normal"` 就行。
+
+
 
 **这是定位「哪个字段导致 400 / 422」的核心功能。**
 
@@ -145,7 +183,7 @@ stream_options = {"include_usage": true}
 │ Sub2API 地址: [________]  □自动补 /v1                    │
 │ API Key: [______________] [显示] □记住 Key                │
 │ 同步路径: [/models]  测试路径: [/chat/completions]        │
-│ [同步模型] [代理配置]  语言: [中文 ▾]                    │
+│ 格式: [OpenAI (Chat Completions) ▾] [同步模型] [代理配置]  语言: [中文 ▾] │
 ├──────────────────┬──────────────────────────────────────┤
 │ 模型列表          │ 请求明细 / 模型汇总 / 日志            │
 │ [全选][全不选]    │                                      │
@@ -240,7 +278,11 @@ stream_options = {"include_usage": true}
 | **随机模式** | 每次请求从「提示词库」随机抽一条 |
 | **随机后缀** | 在抽到的提示词后再随机追加一句要求（简短回答 / 谢谢 / 给个例子 / 换个角度…共 8 种） |
 
-**提示词库**：底部多行文本框，每行一条，点「编辑提示词库...」打开大窗口编辑（支持恢复默认、清空）。内置 20 条覆盖不同任务类型。
+**提示词库**：底部多行文本框，每行一条，点「编辑提示词库...」打开大窗口编辑。内置 20 条覆盖不同任务类型。
+
+> 编辑弹窗只有 **「恢复默认」** 和 **「保存并关闭」** 两个按钮。
+> 弹窗里的编辑只影响副本，**只有点「保存并关闭」才会写回到外面**；
+> 关掉弹窗（右上角 X）就是放弃。
 
 > 随机后缀在「随机模式」关闭时也会生效 —— 此时只是给固定提示词加后缀。
 
@@ -277,6 +319,27 @@ stream_options = {"include_usage": true}
 支持 HTTP / HTTPS 代理。**HTTPS 走代理时的 HTTP/2 上游已适配**（抓包代理对流式请求会用 h2 转发，工具会自动降级协商）。
 
 ---
+
+## 错误提示
+
+错误按**来源**分两类，提示也不同：
+
+**服务端已经回了话**（4xx / 5xx）—— 原样显示响应体，不加任何修饰：
+
+```
+HTTP 401
+{"error":{"message":"Invalid API key provided: sk-xxxx","type":"invalid_request_error"}}
+```
+
+**根本没连上服务器**（DNS 解析失败 / 连接被拒 / 超时 / 证书错误）
+—— 把 Python 原生报错读成人话：
+
+```
+域名解析失败，请检查地址是否正确
+no-such-host.invalid (Errno 11001)
+```
+
+底部「详情弹窗」的错误列同样是服务端的原始响应内容。
 
 ## 多语言
 
@@ -315,21 +378,27 @@ pip install pyinstaller h2 hpack
 python -m PyInstaller --clean --noconfirm build.spec
 ```
 
-产物：`dist/NvidiaBench.exe`，`build.bat` 会自动部署到源码目录的 `模型测速工具.exe`。
+产物：`dist/model-bench.exe`，`build.bat` 会自动部署到源码目录的 `model-bench.exe`。
 
 > `build.bat` 会自动检测并安装缺失的依赖，但**需要先装好 Python 3.8+**（Windows 安装时记得勾选 *Add to PATH*）。
 
 ### 目录结构
 
 ```
-model_bench.py       全部源码（单文件，纯 tkinter）
+model_bench.py       主源码（GUI + 压测引擎）
+replayer.py          请求重放器核心（发请求 / 字段探测）
+replayer_ui.py       请求重放器 UI
+apiformat.py         API 格式适配（Chat Completions / Responses API）
+neterr.py            网络层错误可读化
 build.spec           PyInstaller 配置
 build.bat            一键构建脚本
 deploy.py            部署到源码目录
 i18n_en.json         英文翻译表
 i18n_zh.json         中文翻译表
 config.json          运行时配置（地址 / Key / 模型 / 参数）
+images/              README 截图
 mock_server.py       本地测试用的假 API 服务器
+mock_replay.py       重放器测试用的假 API 服务器
 test_*.py            测试脚本
 ```
 

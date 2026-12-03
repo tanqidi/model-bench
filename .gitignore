@@ -11,8 +11,9 @@ config.json.tmp
 _stop_*.flag
 
 # 打包好的 EXE
-模型测速工具.exe
+model-bench.exe
 NvidiaBench.exe
+模型测速工具.exe
 *.exe
 
 # 编辑器

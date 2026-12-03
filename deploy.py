@@ -12,15 +12,16 @@ import sys
 import time
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(BASE_DIR, "dist", "NvidiaBench.exe")
+SRC = os.path.join(BASE_DIR, "dist", "model-bench.exe")
 # 部署到源码目录本身（不是桌面）
-DST = os.path.join(BASE_DIR, "\u6a21\u578b\u6d4b\u901f\u5de5\u5177.exe")
+DST = os.path.join(BASE_DIR, "model-bench.exe")
 
 
 def kill_running():
     """关掉正在运行的旧版本，否则文件被占用复制不进去"""
-    for image in ("\u6a21\u578b\u6d4b\u901f\u5de5\u5177.exe",
-                  "NvidiaBench.exe", "model_bench.py"):
+    for image in ("model-bench.exe", "NvidiaBench.exe",
+                  "\u6a21\u578b\u6d4b\u901f\u5de5\u5177.exe",
+                  "model_bench.py"):
         try:
             subprocess.run(["taskkill", "/F", "/IM", image],
                            capture_output=True)

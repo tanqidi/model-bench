@@ -1926,7 +1926,9 @@ class BenchApp(tk.Tk):
         self.txt_prompts = tk.Text(bot, height=3, width=60, wrap="word", font=("Microsoft YaHei UI", 9))
         self.txt_prompts.grid(row=2, column=1, columnspan=10, sticky="we", pady=(2, 4))
         self.txt_prompts.insert("1.0", "\n".join(self.v_prompt_lib))
-        self.txt_prompts.bind("<KeyRelease>", lambda e: self.update_lib_count())
+        # 不做实时刷新 —— 用户每敲一个字就刷外面的计数没意义。
+        # 计数在「保存并关闭」（弹窗）或读配置时更新。
+        # 外面这个框的内容本身是直接生效的（下次开测就读它）。
         # 弹性列放在末尾，避免影响上面的固定宽度输入框
         bot.columnconfigure(15, weight=1)
 
@@ -2137,8 +2139,7 @@ class BenchApp(tk.Tk):
         win.title(_T("代理配置"))
         win.resizable(False, False)
         win.transient(self)
-        # 相对主窗口居中（而不是屏幕左上角）
-        self._center_dialog(win, 520, 300)
+        # 弹窗容量在所有控件创建完之后再定（见末尾的 _center_dialog 调用）
 
         ttk.Label(win, text=_T("代理地址（留空 = 不走代理）")).pack(anchor="w", padx=14, pady=(14, 2))
         ttk.Label(win, text=_T("要停用代理，把下面这栏清空后点「保存并启用」即可。"),
@@ -2215,8 +2216,19 @@ class BenchApp(tk.Tk):
 
         e.focus_set()
 
+        # 定位容量：放在所有控件创建完之后，
+        # 否则 reqheight 计的是空弹窗的大小，底部按钮行会被压成薄条。
+        self._center_dialog(win, 520, 300)
+
     def _center_dialog(self, win, width, height):
-        """把弹窗相对主窗口居中显示。"""
+        """把弹窗相对主窗口居中显示。
+
+        必须在所有控件创建完之后调用 —— 否则 winfo_reqheight() 量的是
+        空弹窗的大小，窗口会被定得过小，底部控件被挤扁
+        （按钮文字被裁掉，界面上只剩一条白条）。
+
+        这里还会兜底：如果内容仍然比给定高度大，就按内容放大窗口。
+        """
         try:
             win.update_idletasks()
             win_w = win.winfo_reqwidth()
@@ -2882,6 +2894,9 @@ class BenchApp(tk.Tk):
         # 把菜单挂上（Menubutton 需要手动关联）
         mcopy.config(menu=mcopy.menu)
 
+        # 定位容量：放在所有控件创建完之后，
+        # 否则 reqheight 计的是空弹窗的大小，底部按钮行会被压成薄条。
+        self._center_dialog(win, 820, 640)
 
     def copy_to_clipboard(self, text):
         """复制文本到剪贴板"""
@@ -3121,7 +3136,19 @@ class BenchApp(tk.Tk):
             pass
 
     def on_edit_prompts(self):
-        """打开提示词库编辑弹窗"""
+        """打开提示词库编辑弹窗。
+
+        弹窗里是一个独立副本：
+        - 「恢复默认」只改副本
+        - 随便编辑也只改副本
+        - 只有「保存并关闭」才写回外面的提示词库
+
+        弹窗是模态的（grab_set），开着的时候外面点不动，
+        免得外面被改到一半又不知道到底存没存。
+
+        不需要「取消」和「清空」：右上角 X 就是放弃，
+        清空的话手动把内容删光就行。
+        """
         win = tk.Toplevel(self)
         win.title(_T("编辑提示词库"))
         self._center_dialog(win, 760, 520)
@@ -3129,27 +3156,48 @@ class BenchApp(tk.Tk):
         top.pack(fill="x", padx=8, pady=(8, 4))
         ttk.Label(top, text=_T("每行一条提示词；开启「随机模式」后每次请求随机抽一条。"
                                "勾选「随机后缀」还会再追加一句随机要求。")).pack(side="left")
-        btns = ttk.Frame(win)
-        btns.pack(fill="x", padx=8, pady=4)
-        ttk.Button(btns, text=_T("恢复默认"), command=self.reset_prompts).pack(side="left", padx=2)
-        ttk.Button(btns, text=_T("清空"), command=lambda: self.txt_prompts.delete("1.0", "end")).pack(side="left", padx=2)
-        ttk.Button(btns, text=_T("保存并关闭"), command=lambda: self.save_prompts(win)).pack(side="right", padx=2)
-        ttk.Button(btns, text=_T("取消"), command=win.destroy).pack(side="right", padx=2)
+
+        # 弹窗内的副本
         txt = tk.Text(win, wrap="word", font=("Microsoft YaHei UI", 10))
-        txt.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        txt.pack(fill="both", expand=True, padx=8, pady=(4, 4))
         txt.insert("1.0", "\n".join(self.read_prompt_lib()))
+
+        def read_local():
+            raw = txt.get("1.0", "end")
+            lines = [ln.strip() for ln in raw.splitlines()]
+            return [ln for ln in lines if ln]
+
+        def reset_local():
+            """恢复默认：只改副本，不碰外面。"""
+            txt.delete("1.0", "end")
+            txt.insert("1.0", "\n".join(DEFAULT_PROMPTS))
+
+        def save_local():
+            """保存并关闭：唯一会刷新外面的操作。"""
+            lib = read_local()
+            self.v_prompt_lib = list(lib)
+            self.txt_prompts.delete("1.0", "end")
+            self.txt_prompts.insert("1.0", "\n".join(lib))
+            self.update_lib_count()
+            self.save_config()
+            win.destroy()
+
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", padx=8, pady=(0, 8))
+        ttk.Button(btns, text=_T("恢复默认"), command=reset_local).pack(side="left", padx=2)
+        ttk.Button(btns, text=_T("保存并关闭"), command=save_local).pack(side="right", padx=2)
+
+        # 定位容量：必须放在所有控件创建完之后，
+        # 否则 reqheight 计的是空弹窗的大小，定下来的尺寸会被内容撑破。
+        self._center_dialog(win, 760, 520)
+
         win.transient(self)
-
-    def reset_prompts(self):
-        self.txt_prompts.delete("1.0", "end")
-        self.txt_prompts.insert("1.0", "\n".join(DEFAULT_PROMPTS))
-        self.update_lib_count()
-
-    def save_prompts(self, win):
-        self.v_prompt_lib = self.read_prompt_lib()
-        self.update_lib_count()
-        self.save_config()
-        win.destroy()
+        # 模态：外面不能同时改，避免「到底存没存」说不清
+        try:
+            win.grab_set()
+        except Exception:
+            pass
+        win.focus_set()
 
     # ---------------- 导出 ----------------
     def on_save_config(self):
@@ -3715,6 +3763,89 @@ def main():
                 res["ok"] = res["ok"] and res["chat"].get("ok") and res["chat"].get("has_text")
             if "responses" in res:
                 res["ok"] = res["ok"] and res["responses"].get("ok") and res["responses"].get("has_text")
+            with open(out, "w", encoding="utf-8") as f:
+                json.dump(res, f, ensure_ascii=False, indent=2)
+            app.on_close()
+        except Exception:
+            try:
+                with open(out, "w", encoding="utf-8") as f:
+                    json.dump({"ok": False, "error": str(sys.exc_info()[1])},
+                              f, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+        return
+    # --dialog-test：弹窗自检（按钮不能被压扁）
+    if args and args[0] == "--dialog-test":
+        out = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])),
+                           "dialog_test_result.json")
+        try:
+            app = BenchApp()
+            app.update_idletasks()
+            app.update()
+            res = {}
+
+            def check_dialog(name, opener):
+                """打开弹窗，检查每个按钮的实际高度 >= 请求高度。
+
+                压扁的按钮文字会被裁掉，界面上就只剩一条白条 ——
+                这个检查就是为了抓住这种情况。
+                """
+                try:
+                    opener()
+                except Exception as e:
+                    res[name] = {"ok": False, "error": str(e)}
+                    return
+                for _ in range(30):
+                    app.update_idletasks()
+                    app.update()
+                    time.sleep(0.03)
+                tops = [w for w in app.winfo_children()
+                        if w.winfo_class() == "Toplevel"]
+                if not tops:
+                    res[name] = {"ok": False, "error": "no toplevel"}
+                    return
+                win = tops[-1]
+                bad = []
+
+                def walk(w):
+                    for ch in w.winfo_children():
+                        if ch.winfo_class() == "TButton":
+                            try:
+                                txt = ch.cget("text")
+                                aw = ch.winfo_width()
+                                ah = ch.winfo_height()
+                                rh = ch.winfo_reqheight()
+                                if ah < rh - 2:
+                                    bad.append("%r h=%d req=%d" % (txt, ah, rh))
+                            except Exception:
+                                pass
+                        walk(ch)
+                walk(win)
+                res[name] = {"ok": not bad, "squashed": bad,
+                             "size": "%dx%d" % (win.winfo_width(), win.winfo_height())}
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+
+            check_dialog("prompts", lambda: app.on_edit_prompts())
+            check_dialog("proxy", lambda: app.on_proxy_config())
+
+            # 详情弹窗需要一条记录
+            try:
+                app.records.append({
+                    "idx": 1, "model": "test-model", "ttft_ms": 123.4,
+                    "total_ms": 456.7, "tokens": 42, "tps": 9.8, "status": 200,
+                    "prompt_used": "hi", "response": "hello", "error": "",
+                    "raw_request": '{"model": "test-model"}',
+                    "raw_response": '{"id": "x"}',
+                })
+                check_dialog("detail",
+                             lambda: app.show_detail_window(app.records[-1]))
+            except Exception as e:
+                res["detail"] = {"ok": False, "error": str(e)}
+
+            res["ok"] = all(v.get("ok") for v in res.values() if isinstance(v, dict))
             with open(out, "w", encoding="utf-8") as f:
                 json.dump(res, f, ensure_ascii=False, indent=2)
             app.on_close()
