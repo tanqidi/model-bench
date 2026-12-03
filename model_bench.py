@@ -24,6 +24,18 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 
+# 网络层错误可读化（把 getaddrinfo failed 之类翻译成人话）
+try:
+    import neterr as NE
+except Exception:
+    NE = None
+
+# API 格式适配（Chat Completions / Responses API）
+try:
+    import apiformat as AF
+except Exception:
+    AF = None
+
 # 请求重放器核心（Burp Replayer 式）
 try:
     import replayer as RP
@@ -801,33 +813,69 @@ def _auth_headers(api_key: str, stream: bool = False) -> dict:
 
 
 def http_request(url, api_key, method="GET", payload=None, timeout=30, stream=False):
-    """返回 (status_code, body_bytes_or_text, headers)"""
+    """返回 (status_code, body_bytes_or_text, headers)
+
+    4xx/5xx 由 urllib 抛 HTTPError，这里统一捕获后原样返回
+    (状态码, 响应体, 响应头) —— 服务端说了什么就保留什么，
+    不转成异常，调用方能看到完整的服务端响应。
+    """
     data = None
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=_auth_headers(api_key, stream), method=method)
     opener = _proxy_opener()
-    if opener is not None:
-        with opener.open(req, timeout=timeout) as resp:
+    try:
+        if opener is not None:
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read()
+                return resp.status, raw, dict(resp.headers)
+        if IGNORE_SSL:
+            # 不走代理但需要忽略证书错误
+            ssl_opener = urllib.request.build_opener(
+                urllib.request.HTTPSHandler(context=_ssl_context()))
+            with ssl_opener.open(req, timeout=timeout) as resp:
+                raw = resp.read()
+                return resp.status, raw, dict(resp.headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             return resp.status, raw, dict(resp.headers)
-    if IGNORE_SSL:
-        # 不走代理但需要忽略证书错误
-        ssl_opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=_ssl_context()))
-        with ssl_opener.open(req, timeout=timeout) as resp:
-            raw = resp.read()
-            return resp.status, raw, dict(resp.headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-        return resp.status, raw, dict(resp.headers)
+    except urllib.error.HTTPError as e:
+        # 服务端已经回了话：4xx/5xx 的响应体要保留下来
+        try:
+            raw = e.read()
+        except Exception:
+            raw = b""
+        try:
+            headers = dict(e.headers) if e.headers else {}
+        except Exception:
+            headers = {}
+        return e.code, raw, headers
 
 
 def fetch_models(base_url, api_key, models_path="/models", timeout=30):
-    """同步模型列表 -> list[str]"""
+    """同步模型列表 -> list[str]
+
+    错误分两类，用户看到的提示完全不同：
+    - 服务端回了 4xx/5xx：原样显示响应体（服务端说错 key 就显示错 key）
+    - 压根没连上服务器：把 DNS 失败 / 连接被拒 / 超时翻译成人话
+    """
     url = base_url.rstrip("/") + "/" + models_path.lstrip("/")
-    status, raw, _ = http_request(url, api_key, "GET", timeout=timeout)
+    try:
+        status, raw, _ = http_request(url, api_key, "GET", timeout=timeout)
+    except Exception as e:
+        # 网络层故障：DNS 解析失败、连接被拒、超时、证书错误
+        if NE is not None:
+            d = NE.describe(e, url, get_lang())
+            raise RuntimeError("%s\n%s" % (d["en"] if get_lang() == "en" else d["zh"],
+                                            d["detail"]))
+        raise
     text = raw.decode("utf-8", "replace")
+    if status >= 400:
+        # 服务端已经回了错误：原样呈现响应体，不加修饰
+        body = text.strip()
+        if NE is not None:
+            raise RuntimeError(NE.http_error_text(status, body[:500], get_lang()))
+        raise RuntimeError("HTTP %s\n%s" % (status, body[:500]))
     try:
         obj = json.loads(text)
     except Exception:
@@ -965,11 +1013,15 @@ def _open_cancellable(url, body, headers, timeout):
     return conn
 
 
-def _read_sse(conn, timeout, url=""):
+def _read_sse(conn, timeout, url="", api_format="chat"):
     """逐行读取 SSE。
 
     返回 (首字延迟ms, 总耗时ms, 文本, usage_tokens, reasoning_only, 原始SSE文本)
     最后一项是服务端返回的原始文本（截断到 64KB），供详情弹窗展示。
+
+    两种格式的流式事件结构不同，交给 apiformat.parse_sse_event 统一解析：
+    - Chat Completions: choices[0].delta.content
+    - Responses API:   type=response.output_text.delta 的 delta 字段
     """
     t0 = time.perf_counter()
     ttft = None
@@ -1009,6 +1061,21 @@ def _read_sse(conn, timeout, url=""):
             obj = json.loads(chunk)
         except Exception:
             continue
+        if AF is not None:
+            kind, piece, ntok = AF.parse_sse_event(api_format, obj)
+            if kind in ("text", "reasoning") and piece:
+                if first_chunk:
+                    ttft = (time.perf_counter() - t0) * 1000.0
+                    first_chunk = False
+                if kind == "text":
+                    text_parts.append(piece)
+                else:
+                    reasoning_parts.append(piece)
+            elif kind == "usage" and ntok:
+                tokens = ntok
+            if AF.is_done(api_format, obj):
+                break
+            continue
         for ch in (obj.get("choices") or []):
             delta = ch.get("delta") or {}
             piece = delta.get("content")
@@ -1033,20 +1100,32 @@ def _read_sse(conn, timeout, url=""):
 
 
 def chat_once(base_url, api_key, model, prompt, chat_path="/chat/completions",
-              timeout=120, max_tokens=64, use_stream=True, reasoning_effort=""):
-    """发起一次聊天请求，返回结果 dict（不抛异常，错误写入 ok=False）"""
+              timeout=120, max_tokens=64, use_stream=True, reasoning_effort="",
+              api_format="chat"):
+    """发起一次聊天请求，返回结果 dict（不抛异常，错误写入 ok=False）
+
+    api_format: "chat"      -> Chat Completions（messages / choices）
+                "responses" -> Responses API（input / output）
+    两种格式的路径、请求体、响应体、流式事件都不一样，统一交给
+    apiformat 处理，这里只管流程。
+    """
     url = base_url.rstrip("/") + "/" + chat_path.lstrip("/")
-    payload = {
-        "model": model,
-        "messages": [{"role": "user", "content": _sanitize_text(prompt)}],
-    }
-    if max_tokens and int(max_tokens) > 0:
-        payload["max_tokens"] = int(max_tokens)
-    if use_stream:
-        payload["stream"] = True
-    # 思考强度（仅推理模型有意义；部分网关不支持，传了会 500）
-    if reasoning_effort:
-        payload["reasoning_effort"] = reasoning_effort
+    clean_prompt = _sanitize_text(prompt)
+    if AF is not None:
+        payload = AF.build_payload(api_format, model, clean_prompt,
+                                   max_tokens=max_tokens, use_stream=use_stream,
+                                   reasoning_effort=reasoning_effort)
+    else:
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": clean_prompt}],
+        }
+        if max_tokens and int(max_tokens) > 0:
+            payload["max_tokens"] = int(max_tokens)
+        if use_stream:
+            payload["stream"] = True
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
 
     ttft = None
     total = None
@@ -1070,7 +1149,7 @@ def chat_once(base_url, api_key, model, prompt, chat_path="/chat/completions",
             conn = _open_cancellable(url, data, _auth_headers(api_key, stream=True), timeout)
             try:
                 (ttft, total, text, tokens, reasoning_only,
-                 sse_raw) = _read_sse(conn, timeout, url)
+                 sse_raw) = _read_sse(conn, timeout, url, api_format)
                 text_parts.append(text)
                 raw_response = sse_raw[:RAW_LIMIT]
             finally:
@@ -1088,15 +1167,25 @@ def chat_once(base_url, api_key, model, prompt, chat_path="/chat/completions",
             status, raw, _ = http_request(url, api_key, "POST", payload, timeout=timeout)
             total = (time.perf_counter() - t0) * 1000.0
             raw_response = raw.decode("utf-8", "replace")[:RAW_LIMIT]
+            if status >= 400:
+                # 服务端回了 4xx/5xx：原样显示响应体，不加任何前缀修饰
+                err = raw_response[:300]
+                return {"model": model, "ok": False, "error": err,
+                        "total_ms": total, "ttft_ms": None,
+                        "tokens": 0, "tps": 0.0, "status": status, "response": "",
+                        "raw_request": raw_request, "raw_response": raw_response}
             obj = json.loads(raw.decode("utf-8", "replace"))
-            usage = obj.get("usage") or {}
-            tokens = int(usage.get("completion_tokens") or 0)
-            content = ""
-            reasoning = ""
-            for ch in (obj.get("choices") or []):
-                msg = ch.get("message") or {}
-                content += (msg.get("content") or "")
-                reasoning += (msg.get("reasoning_content") or msg.get("reasoning") or "")
+            if AF is not None:
+                content, reasoning, tokens = AF.parse_response(api_format, obj)
+            else:
+                usage = obj.get("usage") or {}
+                tokens = int(usage.get("completion_tokens") or 0)
+                content = ""
+                reasoning = ""
+                for ch in (obj.get("choices") or []):
+                    msg = ch.get("message") or {}
+                    content += (msg.get("content") or "")
+                    reasoning += (msg.get("reasoning_content") or msg.get("reasoning") or "")
             if not content and reasoning:
                 content = reasoning
             text_parts.append(content)
@@ -1114,8 +1203,13 @@ def chat_once(base_url, api_key, model, prompt, chat_path="/chat/completions",
                 "tokens": 0, "tps": 0.0, "status": code, "response": "",
                 "raw_request": raw_request, "raw_response": err[:RAW_LIMIT]}
     except Exception as e:
-        # 原始异常信息
-        return {"model": model, "ok": False, "error": str(e),
+        # 网络层故障：把 getaddrinfo failed 之类翻译成人话
+        if NE is not None:
+            d = NE.describe(e, url, get_lang())
+            err = "%s\n%s" % (d["en"] if get_lang() == "en" else d["zh"], d["detail"])
+        else:
+            err = str(e)
+        return {"model": model, "ok": False, "error": err,
                 "total_ms": (time.perf_counter() - t0) * 1000.0, "ttft_ms": None,
                 "tokens": 0, "tps": 0.0, "status": None, "response": "",
                 "raw_request": raw_request, "raw_response": ""}
@@ -1216,6 +1310,7 @@ def _run_bench(settings, emit):
     base = settings["base"]
     key = settings["key"]
     chat_path = settings["chat_path"]
+    api_format = settings.get("api_format") or "chat"
     models = settings["models"]
     users = settings["users"]
     per_user = settings["per_user"]
@@ -1262,7 +1357,7 @@ def _run_bench(settings, emit):
         try:
             rec = chat_once(base, key, model, p, chat_path,
                             timeout, max_tokens=maxtok, use_stream=use_stream,
-                            reasoning_effort=effort)
+                            reasoning_effort=effort, api_format=api_format)
         except Exception as e:
             rec = {"model": model, "ok": False, "error": str(e), "total_ms": 0,
                    "ttft_ms": None, "tokens": 0, "tps": 0.0, "status": None}
@@ -1462,7 +1557,7 @@ class BenchApp(tk.Tk):
         for _k in ("base", "key", "auto_v1", "remember", "models_path",
                    "chat_path", "users", "per_user", "timeout", "maxtok",
                    "effort", "stream", "skip_ns", "prompt", "random_prompt",
-                   "add_suffix", "filter", "sort_col"):
+                   "add_suffix", "filter", "sort_col", "api_format"):
             try:
                 state[_k] = getattr(self, "v_" + _k).get()
             except Exception:
@@ -1578,6 +1673,10 @@ class BenchApp(tk.Tk):
         self.v_remember = tk.BooleanVar(value=True)
         self.v_models_path = tk.StringVar(value="/models")
         self.v_chat_path = tk.StringVar(value="/chat/completions")
+        # API 格式：chat = Chat Completions，responses = Responses API
+        self.v_api_format = tk.StringVar(
+            value=(AF.label(AF.DEFAULT_FORMAT) if AF is not None
+                   else "OpenAI (Chat Completions)"))
 
         # 第一行：地址 + Key，紧凑左对齐；地址框固定短，剩余空间留给 Key
         row0 = ttk.Frame(top)
@@ -1600,6 +1699,17 @@ class BenchApp(tk.Tk):
         ttk.Entry(row1, textvariable=self.v_models_path, width=16).pack(side="left")
         ttk.Label(row1, text=_T("测试路径:")).pack(side="left", padx=(14, 4))
         ttk.Entry(row1, textvariable=self.v_chat_path, width=20).pack(side="left")
+        # API 格式下拉框：跟在测试路径右边。切换格式会同步改写路径
+        # （Chat Completions -> /chat/completions，Responses API -> /responses），
+        # 因为两种格式的路径、请求体、响应体、流式事件都不一样。
+        ttk.Label(row1, text=_T("格式:")).pack(side="left", padx=(8, 3))
+        self.cb_api_format = ttk.Combobox(
+            row1, textvariable=self.v_api_format, width=24, state="readonly",
+            values=(AF.labels() if AF is not None
+                    else ["OpenAI (Chat Completions)", "OpenAI (Responses API)"]))
+        self.cb_api_format.pack(side="left")
+        self.cb_api_format.bind("<<ComboboxSelected>>",
+                                lambda e: self.on_change_api_format())
         self.btn_sync = ttk.Button(row1, text=_T("同步模型"), command=self.on_sync)
         self.btn_sync.pack(side="left", padx=(14, 0))
         # 代理配置按钮：紧跟在「同步模型」右边
@@ -1745,6 +1855,17 @@ class BenchApp(tk.Tk):
                     self.log(_T("重放器初始化失败: %s") % e)
                 except Exception:
                     pass
+                # 静默失败会让用户以为「请求重放器」标签不存在 ——
+                # 留一个占位标签，把错误显示出来。
+                try:
+                    ph = ttk.Frame(nb, padding=12)
+                    ttk.Label(ph, text=_T("重放器初始化失败"),
+                              foreground="#c0392b").pack(anchor="w")
+                    ttk.Label(ph, text=str(e), foreground="#c0392b",
+                              wraplength=600).pack(anchor="w", pady=(4, 0))
+                    nb.add(ph, text=_T("请求重放器"))
+                except Exception:
+                    pass
 
         self.nb = nb
         main.add(right, weight=3)
@@ -1878,6 +1999,7 @@ class BenchApp(tk.Tk):
             data = {"base": self.v_base.get(), "auto_v1": self.v_auto_v1.get(),
                     "remember": self.v_remember.get(),
                     "models_path": self.v_models_path.get(), "chat_path": self.v_chat_path.get(),
+                    "api_format": self.api_format(),
                     "users": self.v_users.get(), "per_user": self.v_per_user.get(),
                     "timeout": self.v_timeout.get(), "effort": self.v_effort.get(),
                     "maxtok": self.v_maxtok.get(), "stream": self.v_stream.get(),
@@ -1930,6 +2052,11 @@ class BenchApp(tk.Tk):
         self.v_remember.set(c.get("remember", True))
         self.v_models_path.set(c.get("models_path", "/models"))
         self.v_chat_path.set(c.get("chat_path", "/chat/completions"))
+        # API 格式
+        if AF is not None:
+            saved_fmt = c.get("api_format") or ""
+            if saved_fmt in AF.keys():
+                self.v_api_format.set(AF.label(saved_fmt))
         self.v_users.set(c.get("users", "50"))
         self.v_per_user.set(c.get("per_user", "50"))
         self.v_timeout.set(c.get("timeout", "120"))
@@ -2155,6 +2282,31 @@ class BenchApp(tk.Tk):
     def base_url(self):
         return normalize_base(self.v_base.get(), self.v_auto_v1.get())
 
+    # ---------------- API 格式 ----------------
+    def api_format(self):
+        """当前选中的 API 格式 key（chat / responses）。"""
+        if AF is None:
+            return "chat"
+        k = AF.key_by_label(self.v_api_format.get())
+        return k or AF.DEFAULT_FORMAT
+
+    def on_change_api_format(self):
+        """切换 API 格式：同步改写测试路径。
+
+        两种格式的路径不一样（/chat/completions vs /responses），
+        用户手填过自定义路径的话就别覆盖，只提示一下。
+        """
+        if AF is None:
+            return
+        fmt = self.api_format()
+        want = AF.default_path(fmt)
+        cur = (self.v_chat_path.get() or "").strip()
+        # 当前路径是某个已知格式的默认路径 -> 直接换成新格式的
+        known = {AF.default_path(k) for k in AF.keys()}
+        if cur in known or not cur:
+            self.v_chat_path.set(want)
+        self.save_config()
+
     # ---------------- 重放器辅助 ----------------
     def _proxy_opener_for_replay(self):
         """重放器复用主窗口的代理配置。"""
@@ -2238,6 +2390,13 @@ class BenchApp(tk.Tk):
         for m in self.visible_models():
             self.tree_model.insert("", "end", values=(CHECK_ON if m in keep_open else CHECK_OFF, m, model_kind(m)))
         self.update_count_label()
+        # 重放器的模型下拉框跟侧边栏共用 app.models —— 侧边栏一变就同步过去，
+        # 所以重放器页不需要「刷新模型」按钮。
+        try:
+            if self.replayer is not None:
+                self.replayer._reload_models()
+        except Exception:
+            pass
 
     def update_count_label(self):
         self.lbl_count.configure(text=_T("共 %d 个 / 已选 %d 个") % (len(self.models), len(self.checked)))
@@ -2354,6 +2513,7 @@ class BenchApp(tk.Tk):
 
             settings = {
                 "base": base, "key": key, "chat_path": chat_path,
+                "api_format": self.api_format(),
                 "models": models, "users": users, "per_user": per_user,
                 "timeout": timeout, "maxtok": maxtok, "use_stream": use_stream,
                 "effort": effort, "prompt": prompt,
@@ -3224,6 +3384,8 @@ class BenchApp(tk.Tk):
             if payload is None:
                 self.lbl_status.configure(text=_T("同步失败"))
                 self.btn_sync.configure(state="normal")
+                # 错误文案已经分类过了（服务端说错 vs 压根没连上），
+                # 这里原样显示，不再包一层没信息量的提示
                 messagebox.showerror(_T("同步失败"), str(extra))
             else:
                 # 同步结果覆盖旧的模型列表；保留仍然存在的勾选项
@@ -3474,6 +3636,31 @@ def _is_cjk(text):
     return any("\u4e00" <= ch <= "\u9fff" for ch in (text or ""))
 
 
+def _isolate_config_for_selftest(read_only=False):
+    """自检模式不写用户真实的 config.json。
+
+    否则自检里设的假地址/假 Key 会在退出时 save_config() 覆盖掉
+    用户真实的地址和 Key —— 这个坑踩过一次。
+
+    read_only=True 时仍然从真实 config 读取（api-test 需要真实地址
+    去打真实网关），但所有写入都落到临时目录。
+    """
+    import shutil
+    import tempfile
+    global CONFIG_FILE, CONFIG_DIR
+    real_cfg = os.path.join(CONFIG_DIR, "config.json")
+    d = tempfile.mkdtemp(prefix="nvidia_bench_selftest_")
+    CONFIG_DIR = d
+    CONFIG_FILE = os.path.join(d, "config.json")
+    if read_only:
+        try:
+            if os.path.exists(real_cfg):
+                shutil.copy2(real_cfg, CONFIG_FILE)
+        except Exception:
+            pass
+    return d
+
+
 def main():
     args = sys.argv[1:]
 
@@ -3481,8 +3668,114 @@ def main():
     if args and args[0] == "--worker":
         _worker_main()
         return
+    # --api-test：API 格式自检（两种格式都要能跑通）
+    if args and args[0] == "--api-test":
+        # api-test 要打真实网关，所以从真实 config 读，但写回临时目录
+        _isolate_config_for_selftest(read_only=True)
+        out = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])),
+                           "api_test_result.json")
+        try:
+            app = BenchApp()
+            app.update_idletasks()
+            app.update()
+            res = {"labels": list(app.cb_api_format.cget("values"))}
+            # 格式切换 + 路径联动
+            app.v_api_format.set(AF.label("responses"))
+            app.on_change_api_format()
+            app.update()
+            res["responses_path"] = app.v_chat_path.get()
+            res["responses_key"] = app.api_format()
+            app.v_api_format.set(AF.label("chat"))
+            app.on_change_api_format()
+            app.update()
+            res["chat_path"] = app.v_chat_path.get()
+            res["chat_key"] = app.api_format()
+            # 真实请求（如果 config 里有地址和 key）
+            base = app.base_url()
+            key = app.v_key.get()
+            if base and key:
+                for fmt, path in (("chat", "/chat/completions"),
+                                  ("responses", "/responses")):
+                    try:
+                        rec = chat_once(base, key, "nvidia/nemotron-3-ultra-550b-a55b",
+                                        "hi", chat_path=path, timeout=60,
+                                        max_tokens=32, use_stream=False,
+                                        api_format=fmt)
+                        res[fmt] = {"ok": rec["ok"], "status": rec["status"],
+                                    "tokens": rec["tokens"],
+                                    "has_text": bool((rec["response"] or "").strip())}
+                    except Exception as e:
+                        res[fmt] = {"ok": False, "error": str(e)}
+            res["ok"] = (res.get("responses_path") == "/responses"
+                         and res.get("responses_key") == "responses"
+                         and res.get("chat_path") == "/chat/completions"
+                         and res.get("chat_key") == "chat"
+                         and len(res.get("labels") or []) == 2)
+            if "chat" in res:
+                res["ok"] = res["ok"] and res["chat"].get("ok") and res["chat"].get("has_text")
+            if "responses" in res:
+                res["ok"] = res["ok"] and res["responses"].get("ok") and res["responses"].get("has_text")
+            with open(out, "w", encoding="utf-8") as f:
+                json.dump(res, f, ensure_ascii=False, indent=2)
+            app.on_close()
+        except Exception:
+            try:
+                with open(out, "w", encoding="utf-8") as f:
+                    json.dump({"ok": False, "error": str(sys.exc_info()[1])},
+                              f, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+        return
+    # --err-test：错误提示可读化自检
+    if args and args[0] == "--err-test":
+        _isolate_config_for_selftest()
+        out = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])),
+                           "err_test_result.json")
+        try:
+            res = {}
+            # 1) DNS 失败
+            try:
+                fetch_models("https://no-such-host-xyz-999.invalid/v1", "sk-x", timeout=8)
+                res["dns"] = ""
+            except Exception as e:
+                res["dns"] = str(e)
+            # 2) 连接被拒
+            try:
+                fetch_models("http://127.0.0.1:9/v1", "sk-x", timeout=5)
+                res["refused"] = ""
+            except Exception as e:
+                res["refused"] = str(e)
+            # 3) 英文
+            set_lang("en")
+            try:
+                fetch_models("https://no-such-host-xyz-999.invalid/v1", "sk-x", timeout=8)
+                res["dns_en"] = ""
+            except Exception as e:
+                res["dns_en"] = str(e)
+            set_lang("zh")
+            # DNS \u5931\u8d25\u53ef\u80fd\u8868\u73b0\u4e3a gaierror\uff0c\u4e5f\u53ef\u80fd\u662f
+            # \u89e3\u6790\u5668\u628a\u57df\u540d\u5f15\u5230\u522b\u7684 IP \u540e SSL \u63e1\u624b\u5931\u8d25\u3002
+            # \u4e24\u79cd\u90fd\u7b97\u201c\u5730\u5740\u4e0d\u5bf9\u201d\uff0c\u4e0d\u80fd\u51fa\u73b0 Python \u539f\u751f\u62a5\u9519\u3002
+            res["ok"] = ("getaddrinfo" not in res["dns"]
+                         and "\u8fde\u63a5\u88ab\u62d2\u7edd" in res["refused"]
+                         and "getaddrinfo" not in res["dns_en"]
+                         and ("\u57df\u540d\u89e3\u6790\u5931\u8d25" in res["dns"]
+                              or "DNS lookup failed" in res["dns_en"]
+                              or "\u8fde\u63a5\u88ab\u4e2d\u65ad" in res["dns"]
+                              or "connection" in res["dns_en"].lower()))
+            with open(out, "w", encoding="utf-8") as f:
+                json.dump(res, f, ensure_ascii=False, indent=2)
+        except Exception:
+            try:
+                with open(out, "w", encoding="utf-8") as f:
+                    json.dump({"ok": False, "error": str(sys.exc_info()[1])},
+                              f, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+        return
     # --i18n-test：切语言自检（配置是否保留 + 重放器是否变英文）
     if args and args[0] == "--i18n-test":
+        _isolate_config_for_selftest()
         out = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])),
                            "i18n_test_result.json")
         try:
@@ -3525,7 +3818,10 @@ def main():
                 app.update()
                 time.sleep(0.03)
             zh_tabs = [app.replayer.nb.tab(i, "text") for i in app.replayer.nb.tabs()]
+            tab_states = [app.replayer.nb.tab(t, "state")
+                          for t in app.replayer.nb.tabs()]
             res = {
+                "tab_states": tab_states,
                 "lang_after": get_lang(),
                 "T_send_after": _T("\u53d1\u9001\u8bf7\u6c42"),
                 "v_lang_value": app.v_lang.get(),
@@ -3542,7 +3838,8 @@ def main():
                          and res["maxtok"] == "999"
                          and res["zh_tabs"] != res["en_tabs"]
                          and all(not _is_cjk(t) for t in res["en_tabs"])
-                         and all(_is_cjk(t) for t in res["zh_tabs"]))
+                         and all(_is_cjk(t) for t in res["zh_tabs"])
+                         and res["tab_states"] == ["normal", "disabled", "disabled"])
             with open(out, "w", encoding="utf-8") as f:
                 json.dump(res, f, ensure_ascii=False, indent=2)
             app.on_close()
@@ -3556,6 +3853,7 @@ def main():
         return
     # --layout-test：布局自检（打包后验证底部设置区没被挤没）
     if args and args[0] == "--layout-test":
+        _isolate_config_for_selftest()
         out = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])),
                            "layout_test_result.json")
         try:
@@ -3600,6 +3898,7 @@ def main():
         return
     # --replay-test：重放器自检（打包后验证用）
     if args and args[0] == "--replay-test":
+        _isolate_config_for_selftest()
         base = args[1] if len(args) > 1 else ""
         key = args[2] if len(args) > 2 else ""
         out = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])),
@@ -3622,6 +3921,7 @@ def main():
     except Exception:
         pass
     if args and args[0] == "--selftest":
+        _isolate_config_for_selftest()
         base = args[1] if len(args) > 1 else ""
         key = args[2] if len(args) > 2 else ""
         target = args[3] if len(args) > 3 and args[3] != "--no-dialog" else None

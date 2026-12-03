@@ -17,6 +17,10 @@ a = Analysis(
         "hyperframe", "hyperframe.frame",
         # 请求重放器
         "replayer", "replayer_ui",
+        # 网络错误可读化（在 try/except 里 import，扫描器看不到，必须显式列）
+        "neterr",
+        # API 格式适配（同上）
+        "apiformat",
     ],
     hookspath=[],
     hooksconfig={},

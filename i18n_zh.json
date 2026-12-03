@@ -256,5 +256,18 @@
   "提示词": "Prompt",
   "全部": "All",
   "请求 Payload": "Request Payload",
-  "格式: 字段名 = 值\n（值为 JSON 字面量）": "Format: field = value\n(value is a JSON literal)"
+  "格式: 字段名 = 值\n（值为 JSON 字面量）": "Format: field = value\n(value is a JSON literal)",
+  "域名解析失败，请检查地址是否正确": "DNS lookup failed - check the address",
+  "连接被拒绝，请检查地址和端口是否正确": "Connection refused - check the address and port",
+  "连接超时，请检查网络、代理设置或对方服务是否繁忙": "Connection timed out - check the network, proxy settings, or server load",
+  "SSL 证书校验失败，请检查地址是否正确，或关闭证书校验": "SSL certificate verification failed - check the address or disable verification",
+  "SSL 连接失败，请检查地址是否正确": "SSL connection failed - check the address",
+  "连接被重置，可能是服务端中断了连接": "Connection reset - the server may have dropped the connection",
+  "请求失败，请检查地址是否正确": "Request failed - check the address",
+  "请求失败": "Request failed",
+  "服务端返回了错误": "The server returned an error",
+  "格式:": "Format:",
+  "连接被中断，请检查地址和端口是否正确": "Connection interrupted - check the address and port",
+  "Connection interrupted - check the address and port": "Connection interrupted - check the address and port",
+  "重放器初始化失败": "Replayer failed to initialize"
 }

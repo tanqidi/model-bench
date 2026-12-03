@@ -19,6 +19,12 @@ try:
 except Exception:
     RP = None
 
+# API 格式适配（Chat Completions / Responses API）
+try:
+    import apiformat as AF
+except Exception:
+    AF = None
+
 # _T / set_lang 都在 model_bench 模块级。
 # replayer_ui 被 model_bench 导入，不能在顶层反向 import（会循环），
 # 所以在这里惰性拿一次模块对象。
@@ -112,8 +118,30 @@ class ReplayerPanel(ttk.Frame):
         nb.pack(fill="both", expand=True)
         self.nb = nb
         nb.add(self._build_single(), text=_tr("单次重放"))
+        # 多模型对比 / 字段探测：功能保留但暂时禁用（灰显、点不动）。
+        # 代码不删，以后要用把 state 改回 "normal" 即可。
         nb.add(self._build_compare(), text=_tr("多模型对比"))
         nb.add(self._build_probe(), text=_tr("字段探测"))
+        for _i in (1, 2):
+            try:
+                nb.tab(nb.tabs()[_i], state="disabled")
+            except Exception:
+                pass
+        # 禁用后默认停留在第一个 tab
+        try:
+            nb.select(nb.tabs()[0])
+        except Exception:
+            pass
+
+    def _lang(self):
+        """当前界面语言（zh / en），错误提示要跟着界面走。"""
+        m = _mb()
+        if m is not None:
+            try:
+                return m.get_lang()
+            except Exception:
+                pass
+        return "zh"
 
     # ---------------- 公共：payload 编辑器 ----------------
     def _payload_editor(self, parent, height=6):
@@ -145,9 +173,10 @@ class ReplayerPanel(ttk.Frame):
         txt.insert("1.0", json.dumps(obj, indent=2, ensure_ascii=False))
 
     def _reset_payload(self, box):
+        """重置为默认 payload（按当前 API 格式生成）。"""
         txt = self._find_text(box)
         txt.delete("1.0", "end")
-        txt.insert("1.0", json.dumps(RP.DEFAULT_PAYLOAD, indent=2, ensure_ascii=False))
+        txt.insert("1.0", self._default_payload_text())
 
     def _find_text(self, box):
         for w in box.winfo_children():
@@ -156,8 +185,15 @@ class ReplayerPanel(ttk.Frame):
         return None
 
     def _default_payload_text(self, model=""):
+        """按当前格式生成默认 payload。
+
+        Chat Completions -> messages / max_tokens
+        Responses API   -> input   / max_output_tokens
+        """
         p = dict(RP.DEFAULT_PAYLOAD)
         p["model"] = model or ""
+        if AF is not None:
+            p = RP.convert_payload_format(p, self.api_format())
         return json.dumps(p, indent=2, ensure_ascii=False)
 
     # ---------------- 子页 1：单次重放 ----------------
@@ -168,14 +204,26 @@ class ReplayerPanel(ttk.Frame):
         top.pack(fill="x")
         ttk.Label(top, text=_tr("模型:")).pack(side="left")
         self.v_model = tk.StringVar()
+        # 模型列表直接跟主窗口侧边栏共用一份（app.models），
+        # 不需要「刷新模型」按钮 —— 侧边栏一变这里就跟着变。
         self.cb_model = ttk.Combobox(top, textvariable=self.v_model, width=44,
                                      state="readonly")
         self.cb_model.pack(side="left", padx=(4, 0))
-        ttk.Button(top, text=_tr("刷新模型"),
-                   command=self._reload_models).pack(side="left", padx=6)
-        ttk.Label(top, text=_tr("路径:")).pack(side="left", padx=(8, 0))
+        ttk.Label(top, text=_tr("测试路径:")).pack(side="left", padx=(8, 0))
         self.v_path = tk.StringVar(value="/chat/completions")
         ttk.Entry(top, textvariable=self.v_path, width=20).pack(side="left", padx=(4, 0))
+        # 格式下拉框：跟主窗口的格式选择一致
+        ttk.Label(top, text=_tr("格式:")).pack(side="left", padx=(8, 0))
+        self.v_format = tk.StringVar(
+            value=(AF.label(AF.DEFAULT_FORMAT) if AF is not None
+                   else "OpenAI (Chat Completions)"))
+        self.cb_format = ttk.Combobox(
+            top, textvariable=self.v_format, width=24, state="readonly",
+            values=(AF.labels() if AF is not None
+                    else ["OpenAI (Chat Completions)", "OpenAI (Responses API)"]))
+        self.cb_format.pack(side="left", padx=(4, 0))
+        self.cb_format.bind("<<ComboboxSelected>>",
+                             lambda e: self.on_change_format())
 
         # ===== 左右分栏：左边 Payload，右边原始响应 =====
         # 用 PanedWindow：中间自带可拖动的分隔条，
@@ -333,8 +381,6 @@ class ReplayerPanel(ttk.Frame):
         self.cb_probe_model = ttk.Combobox(top, textvariable=self.v_probe_model,
                                            width=44, state="readonly")
         self.cb_probe_model.pack(side="left", padx=(4, 0))
-        ttk.Button(top, text=_tr("刷新模型"),
-                   command=self._reload_models).pack(side="left", padx=6)
         ttk.Label(top, text=_tr("超时(秒):")).pack(side="left", padx=(8, 0))
         self.v_probe_timeout = tk.StringVar(value="30")
         ttk.Entry(top, textvariable=self.v_probe_timeout, width=6).pack(side="left", padx=(4, 0))
@@ -411,16 +457,59 @@ class ReplayerPanel(ttk.Frame):
     #  辅助
     # ------------------------------------------------------------------ #
     def _reload_models(self):
-        """刷新模型列表到两个下拉框。"""
+        """把主窗口侧边栏的模型列表同步到重放器的下拉框。
+
+        数据源是 app.models —— 和左侧「模型列表」是同一份，
+        所以侧边栏同步/过滤/勾选变化后这里自动保持一致。
+        """
         models = list(self.app.models)
         vals = models or []
         self.cb_model["values"] = vals
         self.cb_probe_model["values"] = vals
         if vals:
-            if not self.v_model.get():
+            if self.v_model.get() not in vals:
                 self.v_model.set(vals[0])
-            if not self.v_probe_model.get():
+            if self.v_probe_model.get() not in vals:
                 self.v_probe_model.set(vals[0])
+        else:
+            self.v_model.set("")
+            self.v_probe_model.set("")
+
+    def api_format(self):
+        """重放器当前选中的 API 格式 key（chat / responses）。"""
+        if AF is None:
+            return "chat"
+        k = AF.key_by_label(self.v_format.get())
+        return k or AF.DEFAULT_FORMAT
+
+    def on_change_format(self):
+        """切换格式：同步改写测试路径 + 转换 payload 的格式字段。
+
+        路径是某个已知格式的默认路径才替换 —— 用户手填过自定义路径就不动。
+        payload 只转换 messages/input 和 max_tokens/max_output_tokens，
+        用户自己写的其它字段一律保留（重放器就是用来自由编辑 payload 的）。
+        """
+        if AF is None:
+            return
+        fmt = self.api_format()
+        want = AF.default_path(fmt)
+        cur = (self.v_path.get() or "").strip()
+        known = {AF.default_path(k) for k in AF.keys()}
+        if cur in known or not cur:
+            self.v_path.set(want)
+        # payload 格式跟着转
+        try:
+            txt = self.txt_payload.get("1.0", "end")
+            obj, err = RP.parse_payload(txt)
+            if obj is None or err:
+                return
+            conv = RP.convert_payload_format(obj, fmt)
+            if conv != obj:
+                self.txt_payload.delete("1.0", "end")
+                self.txt_payload.insert("1.0",
+                                        json.dumps(conv, indent=2, ensure_ascii=False))
+        except Exception:
+            pass
 
     def _use_checked_models(self):
         models = sorted(self.app.checked)
@@ -502,7 +591,7 @@ class ReplayerPanel(ttk.Frame):
             resp = RP.send_raw(url, key, payload, timeout=timeout,
                                opener=self._opener(),
                                ignore_ssl=self._ignore_ssl(),
-                               ssl_context=self._ctx())
+                               ssl_context=self._ctx(), lang=self._lang())
             self._q.put(("replay_resp", rid, resp))
 
         threading.Thread(target=work, daemon=True).start()
@@ -539,7 +628,7 @@ class ReplayerPanel(ttk.Frame):
                 resp = RP.send_raw(url, key, payload, timeout=60,
                                    opener=self._opener(),
                                    ignore_ssl=self._ignore_ssl(),
-                                   ssl_context=self._ctx())
+                                   ssl_context=self._ctx(), lang=self._lang())
                 self._q.put(("replay_cmp", rid, i, m, resp))
 
         threading.Thread(target=work, daemon=True).start()
@@ -608,7 +697,7 @@ class ReplayerPanel(ttk.Frame):
             probe = RP.FieldProbe(url, key, model, base, timeout=timeout,
                                   opener=self._opener(),
                                   ignore_ssl=self._ignore_ssl(),
-                                  ssl_context=self._ctx())
+                                  ssl_context=self._ctx(), lang=self._lang())
 
             def on_result(idx, total, item, resp):
                 self._q.put(("replay_probe", rid, item, idx, total))

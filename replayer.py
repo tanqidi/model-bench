@@ -14,6 +14,12 @@ import time
 import urllib.error
 import urllib.request
 
+# 网络层错误可读化（可选依赖，缺了不影响主功能）
+try:
+    import neterr as NE
+except Exception:
+    NE = None
+
 # --------------------------------------------------------------------------- #
 # 原始请求发送
 # --------------------------------------------------------------------------- #
@@ -32,7 +38,7 @@ def _headers(api_key, stream=False, extra=None):
 
 def send_raw(url, api_key, payload, timeout=60, stream=False,
              extra_headers=None, opener=None, ignore_ssl=False,
-             ssl_context=None):
+             ssl_context=None, lang="zh"):
     """发一个请求，返回原始响应。
 
     返回 dict:
@@ -87,11 +93,19 @@ def send_raw(url, api_key, payload, timeout=60, stream=False,
             "error": None, "request_body": data,
         }
     except Exception as e:
+        # 网络层故障：把 getaddrinfo failed 之类翻译成人话
+        if NE is not None:
+            try:
+                err = NE.message(e, url, lang)
+            except Exception:
+                err = str(e)
+        else:
+            err = str(e)
         return {
             "status": None, "headers": {},
             "body": "", "raw_body": b"",
             "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
-            "error": str(e), "request_body": data,
+            "error": err, "request_body": data,
         }
     return {
         "status": status, "headers": headers,
@@ -143,6 +157,44 @@ DEFAULT_PAYLOAD = {
     "max_tokens": 256,
     "stream": False,
 }
+
+
+def convert_payload_format(payload, target):
+    """把 payload 从一种 API 格式转成另一种。
+
+    Chat Completions -> Responses API:
+        messages   -> input
+        max_tokens -> max_output_tokens
+    Responses API   -> Chat Completions:
+        input      -> messages
+        max_output_tokens -> max_tokens
+
+    只转换这两个「格式必需」的字段，用户自己写的其它字段一律保留 ——
+    重放器的核心价值就是能自由编辑 payload，不能乱动。
+    """
+    if not isinstance(payload, dict):
+        return payload
+    out = dict(payload)
+    if target == "responses":
+        if "messages" in out and "input" not in out:
+            out["input"] = out.pop("messages")
+        if "max_tokens" in out and "max_output_tokens" not in out:
+            out["max_output_tokens"] = out.pop("max_tokens")
+    else:
+        if "input" in out and "messages" not in out:
+            out["messages"] = out.pop("input")
+        if "max_output_tokens" in out and "max_tokens" not in out:
+            out["max_tokens"] = out.pop("max_output_tokens")
+    return out
+
+
+def payload_format_of(payload):
+    """猜一个 payload 当前是哪种格式。"""
+    if not isinstance(payload, dict):
+        return "chat"
+    if "input" in payload and "messages" not in payload:
+        return "responses"
+    return "chat"
 
 
 def parse_payload(text):
@@ -209,7 +261,7 @@ class FieldProbe:
     """
 
     def __init__(self, url, api_key, model, base_payload, timeout=60,
-                 opener=None, ignore_ssl=False, ssl_context=None):
+                 opener=None, ignore_ssl=False, ssl_context=None, lang="zh"):
         self.url = url
         self.api_key = api_key
         self.model = model
@@ -218,11 +270,12 @@ class FieldProbe:
         self.opener = opener
         self.ignore_ssl = ignore_ssl
         self.ssl_context = ssl_context
+        self.lang = lang
 
     def _send(self, payload):
         return send_raw(self.url, self.api_key, payload, timeout=self.timeout,
                         opener=self.opener, ignore_ssl=self.ignore_ssl,
-                        ssl_context=self.ssl_context)
+                        ssl_context=self.ssl_context, lang=self.lang)
 
     def run(self, candidates, on_result=None, should_stop=None):
         """跑一轮字段探测。
