@@ -24,28 +24,68 @@ import ssl
 import sys
 import urllib.error
 
-# 翻译表目录：打包后是 EXE 同目录，源码运行时是脚本同目录
-I18N_DIR = (os.path.dirname(os.path.abspath(sys.executable))
-            if getattr(sys, "frozen", False)
-            else os.path.dirname(os.path.abspath(__file__)))
-
 _TABLES = {}
 
 
-def _load_tables():
-    """载入 i18n_zh.json / i18n_en.json。"""
-    global _TABLES
-    _TABLES = {}
-    for lang in ("zh", "en"):
-        path = os.path.join(I18N_DIR, "i18n_%s.json" % lang)
-        try:
+def _embedded(lang):
+    """从 PyInstaller 包内读取内嵌的翻译表（打包时的兜底副本）。"""
+    try:
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            path = os.path.join(meipass, "i18n_%s.json" % lang)
             if os.path.exists(path):
                 with open(path, "r", encoding="utf-8-sig") as f:
                     data = json.load(f)
                 if isinstance(data, dict):
-                    _TABLES[lang] = data
-        except Exception:
-            pass
+                    return data
+    except Exception:
+        pass
+    return None
+
+
+def _load_tables():
+    """载入 i18n_zh.json / i18n_en.json：文档目录优先，内嵌副本兜底。
+
+    和 model_bench / replayer 保持一致 —— 一切以「文档\\model-bench」为准；
+    文档目录没有就用打包进 EXE 的内嵌副本。
+    """
+    global _TABLES
+    _TABLES = {}
+    # 文档目录（延迟导入，避免和 model_bench 产生循环依赖）
+    doc_dir = None
+    try:
+        import model_bench as _mb
+        doc_dir = os.path.join(_mb._documents_dir(), "model-bench")
+    except Exception:
+        pass
+    for lang in ("zh", "en"):
+        table = None
+        if doc_dir:
+            path = os.path.join(doc_dir, "i18n_%s.json" % lang)
+            try:
+                if os.path.exists(path):
+                    with open(path, "r", encoding="utf-8-sig") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict):
+                        table = data
+            except Exception:
+                table = None
+        if table is None:
+            table = _embedded(lang)
+        if table is None:
+            # 第三层兜底：脚本自身所在目录（仅源码运行时生效）
+            try:
+                src_dir = os.path.dirname(os.path.abspath(__file__))
+                path = os.path.join(src_dir, "i18n_%s.json" % lang)
+                if os.path.exists(path):
+                    with open(path, "r", encoding="utf-8-sig") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict):
+                        table = data
+            except Exception:
+                table = None
+        if table is not None:
+            _TABLES[lang] = table
 
 
 _load_tables()

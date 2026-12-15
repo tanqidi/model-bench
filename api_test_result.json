@@ -1,0 +1,23 @@
+{
+  "labels": [
+    "OpenAI (Chat Completions)",
+    "OpenAI (Responses API)"
+  ],
+  "responses_path": "/responses",
+  "responses_key": "responses",
+  "chat_path": "/chat/completions",
+  "chat_key": "chat",
+  "chat": {
+    "ok": true,
+    "status": 200,
+    "tokens": 32,
+    "has_text": true
+  },
+  "responses": {
+    "ok": true,
+    "status": 200,
+    "tokens": 32,
+    "has_text": true
+  },
+  "ok": true
+}

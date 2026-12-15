@@ -28,15 +28,16 @@ except Exception:
 # _T / set_lang 都在 model_bench 模块级。
 # replayer_ui 被 model_bench 导入，不能在顶层反向 import（会循环），
 # 所以在这里惰性拿一次模块对象。
-import sys as _sys
+import os
+import sys
 
 
 def _mb():
     """取主模块（model_bench / __main__），惰性查找，避免循环 import。"""
-    m = _sys.modules.get("model_bench")
+    m = sys.modules.get("model_bench")
     if m is not None:
         return m
-    main = _sys.modules.get("__main__")
+    main = sys.modules.get("__main__")
     if main is not None and hasattr(main, "get_lang"):
         return main
     return None
@@ -73,17 +74,43 @@ def _tr(text):
 
 
 def _load_table():
-    """读取 i18n_en.json（打包后在 EXE 同目录）。"""
+    """读取 i18n_en.json：文档目录优先，EXE 内嵌副本兜底。
+
+    和 model_bench 的翻译表逻辑一致 —— 一切以文档目录为准。
+    文档目录没有就用打包进 EXE 的内嵌副本，保证重放器在任何环境都有英文。
+    """
     global _TABLE
     _TABLE = {}
+    # 1) 文档目录（用户可编辑的翻译表）
     try:
-        # 打包后 i18n_en.json 在 EXE 同目录（build.spec 的 datas 是 "."），
-        # 不是 PyInstaller 的临时解包目录 —— 那里只有 .py 源码。
-        if getattr(sys, "frozen", False):
-            base = os.path.dirname(os.path.abspath(sys.executable))
-        else:
-            base = os.path.dirname(os.path.abspath(__file__))
-        path = os.path.join(base, "i18n_en.json")
+        import model_bench as _mb
+        doc_dir = os.path.join(_mb._documents_dir(), "model-bench")
+        path = os.path.join(doc_dir, "i18n_en.json")
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                _TABLE = data
+                return
+    except Exception:
+        pass
+    # 2) EXE 内嵌副本（PyInstaller 打包时塞进去的）
+    try:
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            path = os.path.join(meipass, "i18n_en.json")
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    _TABLE = data
+                    return
+    except Exception:
+        pass
+    # 3) 脚本自身所在目录（仅源码运行时兜底）
+    try:
+        src_dir = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(src_dir, "i18n_en.json")
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)

@@ -52,34 +52,117 @@ except Exception:
     ctypes = None
 
 # --------------------------------------------------------------------------- #
+# 文档目录 & 配置路径
+#
+# 必须定义在 _load_i18n() 调用之前 —— i18n 加载也要用到文档目录。
+# --------------------------------------------------------------------------- #
+def _documents_dir():
+    """用户的「文档」目录。
+
+    优先用系统已知文件夹（文档库），取不到再用 USERPROFILE\\Documents。
+    文档库可能被 OneDrive 重定向（如 C:\\Users\\xxx\\OneDrive\\Documents），
+    SHGetKnownFolder 拿到的才是用户实际看到的那个「文档」。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+        # FOLDERID_Documents = {7D49D726-3C21-470D-A315-B165F12C2942}
+        clsid = (ctypes.c_char * 16).from_buffer_copy(bytes.fromhex(
+            "26D7497D213C0D47A315B165F12C2942"))
+        path = ctypes.create_unicode_buffer(260)
+        # SHGetKnownFolderPathW: 第三个参数 0x40 = 不存在则创建
+        hr = ctypes.windll.shell32.SHGetKnownFolderPathW(
+            clsid, 0x40, None, ctypes.byref(path))
+        if hr == 0 and path.value:
+            return path.value
+    except Exception:
+        pass
+    fallback = os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")),
+                            "Documents")
+    return fallback
+
+
+# 配置文件唯一存放位置：「文档\\model-bench」。
+#
+# 一切以文档目录为准：EXE 复制到哪、旁边有没有旧 config.json，
+# 都不影响配置。这里不做任何「从 EXE 旁边迁移旧配置」的事 ——
+# 文档目录没有就是没有，打开就是空界面，由用户自己填。
+CONFIG_DIR = os.path.join(_documents_dir(), "model-bench")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+
+
+# --------------------------------------------------------------------------- #
 # i18n
 #
 # 界面文字统一走 _T("中文原文")，按当前语言返回对应文案。
-# 翻译表放在同目录的 i18n_en.json，可直接编辑，不用改代码。
+# 翻译表查找顺序（和 config.json 一样，一切以文档目录为准）：
+#   1. 「文档\model-bench\i18n_<lang>.json」 —— 用户可编辑的翻译表
+#   2. EXE 内嵌副本（PyInstaller 打包时塞进去的） —— 兜底，保证任何环境都有英文
 # 首次启动弹语言选择，选择结果存进 config.json。
 # --------------------------------------------------------------------------- #
-# 翻译表目录：打包后是 EXE 同目录，源码运行时是脚本同目录
-I18N_DIR = (os.path.dirname(os.path.abspath(sys.executable))
-            if getattr(sys, "frozen", False)
-            else os.path.dirname(os.path.abspath(__file__)))
 _LANG = "zh"            # 当前语言
 _TRANSLATIONS = {}      # {lang: {zh_text: lang_text}}
 
 
+def _embedded_i18n(lang):
+    """从 PyInstaller 包内读取内嵌的翻译表（打包时的兜底副本）。"""
+    try:
+        import sys as _s
+        meipass = getattr(_s, "_MEIPASS", None)
+        if meipass:
+            path = os.path.join(meipass, "i18n_%s.json" % lang)
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+    except Exception:
+        pass
+    return None
+
+
 def _load_i18n():
-    """载入翻译表。找不到 json 时中文模式仍可用（原文即中文）。"""
+    """载入翻译表：文档目录 > EXE 内嵌副本 > 脚本自身目录。
+
+    查找顺序（一切以文档目录为准）：
+      1. 「文档\\model-bench\\i18n_<lang>.json」 —— 用户可编辑的翻译表
+      2. EXE 内嵌副本（PyInstaller 打包时塞进去的）—— 打包后兜底
+      3. 脚本自身所在目录 —— 仅源码运行（未打包）时兜底，
+         保证开发者直接跑 .py 时翻译表也能加载。
+    """
     global _TRANSLATIONS
     _TRANSLATIONS = {"zh": {}, "en": {}}
+    doc_dir = os.path.join(_documents_dir(), "model-bench")
+    # 第三层兜底：源码运行时用脚本所在目录（打包后无 _MEIPASS 也不会走到这）
+    try:
+        src_dir = os.path.dirname(os.path.abspath(__file__))
+    except Exception:
+        src_dir = None
     for lang in ("zh", "en"):
-        path = os.path.join(I18N_DIR, "i18n_%s.json" % lang)
+        table = None
+        path = os.path.join(doc_dir, "i18n_%s.json" % lang)
         try:
             if os.path.exists(path):
                 with open(path, "r", encoding="utf-8-sig") as f:
                     data = json.load(f)
                 if isinstance(data, dict):
-                    _TRANSLATIONS[lang] = data
+                    table = data
         except Exception:
-            pass
+            table = None
+        if table is None:
+            table = _embedded_i18n(lang)
+        if table is None and src_dir:
+            path = os.path.join(src_dir, "i18n_%s.json" % lang)
+            try:
+                if os.path.exists(path):
+                    with open(path, "r", encoding="utf-8-sig") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict):
+                        table = data
+            except Exception:
+                table = None
+        if table is not None:
+            _TRANSLATIONS[lang] = table
 
 
 def set_lang(lang):
@@ -259,16 +342,6 @@ class RequestRegistry:
 # 全局注册表：chat_once 用它登记在途连接
 ACTIVE_REQUESTS = RequestRegistry()
 
-
-def _app_dir():
-    """配置文件所在目录：打包后为 EXE 同目录；源码运行时为脚本同目录。"""
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(os.path.abspath(sys.executable))
-    return os.path.dirname(os.path.abspath(__file__))
-
-
-CONFIG_DIR = _app_dir()
-CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 
 # 并发上限：超过这个数就排队，避免把 UI 拖死。
 #
@@ -1497,6 +1570,7 @@ class BenchApp(tk.Tk):
         self.restore_cached_models()
         self._cfg_ready = True
         self.restore_window_state()
+        self._track_window_state()   # 窗口尺寸/位置/最大化状态变化时实时记住
         self.after(100, self._drain_queue)
 
     def restore_cached_models(self):
@@ -1715,6 +1789,10 @@ class BenchApp(tk.Tk):
         # 代理配置按钮：紧跟在「同步模型」右边
         self.btn_proxy = ttk.Button(row1, text=_T("代理配置"), width=9, command=self.on_proxy_config)
         self.btn_proxy.pack(side="left", padx=(6, 0))
+        # 配置目录按钮：打开资源管理器并定位 config.json
+        self.btn_open_cfg = ttk.Button(row1, text=_T("配置目录"), width=9,
+                                       command=self.on_open_config_dir)
+        self.btn_open_cfg.pack(side="left", padx=(6, 0))
         # 语言切换：放在代理按钮右边，随时可改
         ttk.Label(row1, text=_T("语言:")).pack(side="left", padx=(14, 3))
         self.v_lang = tk.StringVar(value=get_lang())
@@ -1994,7 +2072,7 @@ class BenchApp(tk.Tk):
             return {}
 
     def save_config(self):
-        """保存配置到 EXE 同目录的 config.json（含地址、Key、模型列表、勾选状态）"""
+        """保存配置到「文档\\model-bench\\config.json」（含地址、Key、模型列表、勾选状态）"""
         try:
             if not os.path.isdir(CONFIG_DIR):
                 os.makedirs(CONFIG_DIR, exist_ok=True)
@@ -2127,6 +2205,28 @@ class BenchApp(tk.Tk):
 
     def toggle_key(self):
         self.e_key.configure(show="" if self.e_key.cget("show") else "●")
+
+    # ---------------- 配置目录 ----------------
+    def on_open_config_dir(self):
+        """在资源管理器里打开配置目录，并选中 config.json。
+
+        用 explorer /select 而不是直接 open 目录：
+        打开的同时就高亮 config.json，用户一眼定位到文件。
+        配置目录不存在时先建出来再打开，避免 explorer 弹「位置不可用」。
+        """
+        import subprocess
+        try:
+            d = CONFIG_DIR
+            if not os.path.isdir(d):
+                os.makedirs(d, exist_ok=True)
+            target = CONFIG_FILE
+            if os.path.exists(target):
+                # /select,<路径>：打开父目录并选中该文件
+                subprocess.Popen(["explorer", "/select,", target])
+            else:
+                subprocess.Popen(["explorer", d])
+        except Exception as e:
+            messagebox.showerror(_T("打开失败"), _T("无法打开配置目录: %s") % e)
 
     # ---------------- 代理配置 ----------------
     def on_proxy_config(self):
@@ -3009,6 +3109,16 @@ class BenchApp(tk.Tk):
             if len(parts) >= 3:
                 state["x"] = int(parts[1])
                 state["y"] = int(parts[2])
+            # 记录最大化/最小化状态：否则下次启动只恢复成「普通窗口」，
+            # 最大化过的窗口再打开就不是最大化的了（用户感知=大小没记住）。
+            try:
+                st = self.state()          # 形如 ("normal",) / ("zoomed",) / ("iconic",)
+                if "zoomed" in st:
+                    state["maximized"] = True
+                elif "iconic" in st:
+                    state["minimized"] = True
+            except Exception:
+                pass
             # 左右分栏比例（sash 位置）
             try:
                 sash = self.main_pane.sashpos(0)
@@ -3042,6 +3152,12 @@ class BenchApp(tk.Tk):
                     self.geometry("%dx%d" % (w, h))
             if "sash" in st:
                 self._restore_sash(int(st["sash"]))
+            # 最大化 / 最小化状态：延后到窗口真正显示后再设置，
+            # 否则在 build_ui 阶段就 zoomed 会被后续布局冲掉。
+            if st.get("maximized"):
+                self.after(150, self._restore_maximize)
+            elif st.get("minimized"):
+                self.after(150, self._restore_minimize)
             # 重放器分栏比例：面板在 Notebook 里，初始不可见时 sashpos 取不到，
             # 所以延后到窗口显示后再试。
             if "replay_ratio" in st:
@@ -3050,6 +3166,22 @@ class BenchApp(tk.Tk):
                 except Exception:
                     pass
                 self.after(300, self._restore_replay_sash)
+        except Exception:
+            pass
+
+    def _restore_maximize(self):
+        """恢复上次退出时的最大化状态。"""
+        try:
+            if self.winfo_exists():
+                self.state("zoomed")
+        except Exception:
+            pass
+
+    def _restore_minimize(self):
+        """恢复上次退出时的最小化状态（图标化到任务栏）。"""
+        try:
+            if self.winfo_exists():
+                self.iconify()
         except Exception:
             pass
 
@@ -3117,6 +3249,52 @@ class BenchApp(tk.Tk):
             os.replace(tmp, CONFIG_FILE)
         except Exception:
             pass
+
+    def _track_window_state(self):
+        """窗口尺寸/位置/最大化状态一变就记住（防抖 1.5s）。
+
+        退出时固然会保存一次，但如果程序崩溃或被任务管理器强杀，
+        那次保存就不会发生。所以这里监听 <Configure>（每次移动/缩放/
+        最大化/还原都会触发）和 <FocusIn>（点任务栏图标最小化/还原时
+        不触发 Configure），把最新状态即时写进配置。
+        写的是同一个 config.json，用 os.replace 原子替换，不会写坏。
+        """
+        self._win_track_last = ""
+        self._win_track_job = None
+
+        def grab():
+            try:
+                return (self.geometry(), str(self.state()))
+            except Exception:
+                return ("", "")
+
+        def on_event(_e=None):
+            cur = grab()
+            if cur == self._win_track_last:
+                return
+            self._win_track_last = cur
+            if self._win_track_job is not None:
+                try:
+                    self.after_cancel(self._win_track_job)
+                except Exception:
+                    pass
+            # 防抖：停止变化 0.6s 后再落盘。
+            # 取 0.6s 是权衡：拖动窗口时 <Configure> 每帧都触发，太短会疯狂写文件；
+            # 但也不能太长——最大化/还原是瞬间操作，如果用户点完最大化马上关窗口，
+            # 防抖还没落盘就会丢状态（曾经因此没记住最大化）。
+            self._win_track_job = self.after(600, self._win_track_write)
+
+        def write():
+            self._win_track_job = None
+            try:
+                self.save_window_state()
+            except Exception:
+                pass
+
+        self.bind("<Configure>", on_event, add="+")
+        self.bind("<FocusIn>", on_event, add="+")
+        self._win_track_write = write
+        self._win_track_event = on_event
 
     # ---------------- 提示词库 ----------------
     def read_prompt_lib(self):
@@ -3528,6 +3706,13 @@ class BenchApp(tk.Tk):
             pass
         self._cleanup_proc()
         ACTIVE_REQUESTS.close_all()   # 掐断在途请求，窗口才能立刻关掉
+        # 取消挂起的窗口状态防抖任务，立即落盘一次，确保最大化/尺寸变化不丢
+        try:
+            if getattr(self, "_win_track_job", None) is not None:
+                self.after_cancel(self._win_track_job)
+                self._win_track_job = None
+        except Exception:
+            pass
         self.save_config()
         self.save_window_state()
         self.destroy()
@@ -3588,7 +3773,8 @@ def selftest(base_url, api_key, target_model=None):
         if not recs:
             raise RuntimeError(_T("测试未产生任何记录"))
         ok_n = sum(1 for r in recs if r["ok"])
-        # 验证 config.json 落在 EXE 同目录，且包含模型列表
+        # 验证 config.json 落在「文档\model-bench」，且包含模型列表
+        # （selftest 前面已把 CONFIG_DIR 指到临时目录，这里验证的是隔离后的路径）
         cfg_ok = os.path.exists(CONFIG_FILE)
         cfg_models = 0
         if cfg_ok:

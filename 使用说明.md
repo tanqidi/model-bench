@@ -36,7 +36,9 @@
 7. 点 **开始测试**
 8. 看结果、点表头排序、导出 CSV
 
-> 所有配置存在 **EXE 同目录的 `config.json`**。下次打开直接就有模型和配置，点「开始测试」即可。
+> 所有配置**只**存在 **`文档\model-bench\config.json`**（Windows「文档」目录下的固定文件夹）。
+> 一切以文档目录为准：EXE 复制到哪都不影响配置，也不会从 EXE 旁边读取或迁移任何旧配置。
+> 文档目录里没有配置时打开就是空界面，填好配置后自动保存到这里，下次打开直接就有。
 
 ---
 
@@ -347,7 +349,7 @@ no-such-host.invalid (Errno 11001)
 
 选择结果存在 `config.json` 的 `lang` 字段。
 
-想改英文文案：直接编辑 `i18n_en.json`，改完重新构建即可。
+翻译表 `i18n_en.json` / `i18n_zh.json` 和 `config.json` 放在同一个文件夹「文档\model-bench」，想改英文文案直接编辑即可，**无需重新构建**，重启程序生效。程序查找翻译表的顺序：文档目录 → EXE 内嵌副本（兜底）→ 源码目录（仅开发时）。
 
 ---
 
@@ -393,9 +395,9 @@ neterr.py            网络层错误可读化
 build.spec           PyInstaller 配置
 build.bat            一键构建脚本
 deploy.py            部署到源码目录
-i18n_en.json         英文翻译表
-i18n_zh.json         中文翻译表
-config.json          运行时配置（地址 / Key / 模型 / 参数）
+i18n_en.json         英文翻译表（实际读写位置为「文档\model-bench\」）
+i18n_zh.json         中文翻译表（实际读写位置为「文档\model-bench\」）
+config.json          运行时配置（地址 / Key / 模型 / 参数），实际读写位置为「文档\model-bench\」
 images/              README 截图
 mock_server.py       本地测试用的假 API 服务器
 mock_replay.py       重放器测试用的假 API 服务器
@@ -419,13 +421,13 @@ Python 的 GIL 意味着：几十个网络线程在 socket 上阻塞 / 唤醒时
 - HTTPS 代理的 CONNECT 隧道手工实现（`http.client` 的 `set_tunnel()` 对抓包代理的响应头解析太挑）
 - 明细表插入用计数器代替 `get_children()` 全量遍历，避免 O(n²)
 - 批量插入时挂起重绘，插完统一恢复
-- 窗口大小 / 位置 / 分栏比例持久化（Tk 布局未完成时设 sash 会被覆盖，用渐进校正解决）
+- 窗口大小 / 位置 / **最大化状态** / 分栏比例持久化（Tk 布局未完成时设 sash 会被覆盖，用渐进校正解决）。窗口尺寸/位置/最大化一变就实时写进 config.json（0.6s 防抖），程序崩溃或被强杀也不丢状态
 
 ---
 
 ## 注意事项
 
-- **配置文件 `config.json` 含 API Key，请勿分享该文件**
+- **配置文件在 `文档\model-bench\config.json`，含 API Key，请勿分享该文件**
 - 测速本质上是发**真实请求**，会消耗你的额度。建议先用 `5 个用户 × 2 次` 试跑，确认配置无误再跑大规模
 - 想测单请求延迟，把 **模拟用户数设为 1**；想测吞吐 / 抗压能力就往上加
 - 点「同步模型」会覆盖 `config.json` 里旧的模型列表（但保留仍然存在的勾选项）

@@ -44,14 +44,25 @@ def main():
             size = os.path.getsize(DST)
             print("  Deployed: %s" % DST)
             print("  Size: %d bytes" % size)
-            # 翻译表也放一份在 EXE 旁边，方便直接编辑
-            for name in ("i18n_en.json", "i18n_zh.json"):
-                src_json = os.path.join(BASE_DIR, name)
-                if os.path.exists(src_json):
-                    try:
-                        shutil.copyfile(src_json, os.path.join(BASE_DIR, name))
-                    except Exception:
-                        pass
+            # 翻译表放在「文档\model-bench」（和 config.json 同一个文件夹），
+            # 不放 EXE 旁边 —— 一切以文档目录为准。这里只负责确保文档目录
+            # 里有最新的翻译表，方便用户直接编辑。
+            try:
+                # 优先用 model_bench 的文档目录逻辑（支持 OneDrive 重定向）
+                try:
+                    import model_bench as _mb
+                    doc_dir = os.path.join(_mb._documents_dir(), "model-bench")
+                except Exception:
+                    doc_dir = os.path.join(
+                        os.environ.get("USERPROFILE", os.path.expanduser("~")),
+                        "Documents", "model-bench")
+                os.makedirs(doc_dir, exist_ok=True)
+                for name in ("i18n_en.json", "i18n_zh.json"):
+                    src_json = os.path.join(BASE_DIR, name)
+                    if os.path.exists(src_json):
+                        shutil.copyfile(src_json, os.path.join(doc_dir, name))
+            except Exception:
+                pass
             return 0
         except PermissionError:
             print("  Retry %d/8 ..." % (attempt + 1))
