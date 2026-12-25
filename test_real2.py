@@ -14,7 +14,7 @@ TARGET = "nvidia/nemotron-3-ultra-550b-a55b"
 
 models = nb.fetch_models(BASE, KEY, "/models", timeout=60)
 print("模型总数: %d" % len(models))
-chat_models = [m for m in models if nb.model_kind(m) == "对话"]
+chat_models = [m for m in models if nb.model_kind(m) == "Chat"]
 print("对话类模型: %d" % len(chat_models))
 print("目标在列表中:", TARGET in models)
 
