@@ -22,7 +22,7 @@ import socket
 import random
 import shutil
 import tkinter as tk
-from tkinter import ttk, filedialog
+from tkinter import ttk, filedialog, font as tkfont
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 
 # 网络层错误可读化（把 getaddrinfo failed 之类翻译成人话）
@@ -279,17 +279,6 @@ def _alert(parent, title, message):
     """信息/警告/错误提示框：单按钮「确定 / OK」，按钮文字走 i18n。"""
     _dialog(parent, title, message, [("ok", _T("确定"))],
             default="ok", escape="ok")
-
-
-def ask_three(parent, title, message, yes_text=None, no_text=None,
-              cancel_text=None):
-    """三选对话框，返回 "yes" / "no" / "cancel"（Esc 或关闭窗口视为 cancel）。"""
-    return _dialog(
-        parent, title, message,
-        [("yes", yes_text or _T("是")),
-         ("no", no_text or _T("否")),
-         ("cancel", cancel_text or _T("取消"))],
-        default="yes", escape="cancel")
 
 
 def choose_language(parent=None):
@@ -1112,292 +1101,81 @@ def fetch_models(base_url, api_key, models_path="/models", timeout=30):
 
 
 # --------------------------------------------------------------------------- #
-# NVIDIA NIM 可用性检测（build.nvidia.com / NGC）
+# 模型检测（真实对话探测，参考 model-gateway 的健康检查逻辑）
 #
-# 流程与 NVIDIA模型可用性检测.html 完全一致：
-#   1. GET https://api.ngc.nvidia.com/v2/search/catalog/resources/ENDPOINT
-#        ?q={"query":"orgName:/"qc69jvmznzxy/"",...}&group-labels-by-labelset=true
-#      分页抓全 -> 目录条目（name 即 build.nvidia.com 页面里的模型标识）
-#   2. 把侧边栏的模型 id（如 nvidia/nemotron-3-nano-omni-30b-a3b-reasoning）
-#      去掉发布方后归一化（只保留 [a-z0-9]）匹配目录条目；先精确后前后缀
-#   3. GET https://api.ngc.nvidia.com/v2/endpoints/qc69jvmznzxy/{name}/spec
-#        attributes.showUnavailableBanner === true  -> 不可用（playground 显示
-#                                                      We'll Be Right Back）
-#        false 或无该字段                           -> 可用
-#        匹配不到目录条目                           -> 无对应页面
-#   4. attributes.playground.type 是官方原始类型（chat / custom / guard /
-#      decider ...），直接显示在侧边栏「类型」列
-# 判据只依赖公开只读接口，不需要用户 Key。
+# 对每个模型真实发起一次最小对话请求：
+#   POST {base_url}{chat_path}
+#   {"model": <id>, "messages":[{"role":"user","content":"hi"}],
+#    "max_tokens":5, "stream":false}
+# - HTTP 200        -> ok（记录耗时 ms）
+# - HTTP 4xx/5xx    -> fail（保留状态码与响应片段）
+# - 网络异常 / 超时 -> error
+# 判据是「此刻真的能推理」；会消耗极少量 token。
 # --------------------------------------------------------------------------- #
-NIM_ORG = "qc69jvmznzxy"
-NIM_API_BASE = "https://api.ngc.nvidia.com"
-NIM_WEB_BASE = "https://build.nvidia.com"
-NIM_CATALOG_URL = NIM_API_BASE + "/v2/search/catalog/resources/ENDPOINT"
-NIM_SPEC_BASE = NIM_API_BASE + "/v2/endpoints/" + NIM_ORG + "/"
-NIM_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-          "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36")
-# 内置 NVIDIA 官方测试地址与 Key：勾选 NIM 检测后同步时，可一键切到官方地址
-# 抓最新模型列表，避免 sub2api 等网关列表落后导致 NIM 模型测不全。
-NIM_V1_BASE = "https://integrate.api.nvidia.com/v1"
-NIM_BUILTIN_KEY = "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"
+PROBE_PROMPT = "hi"
+PROBE_MAX_TOKENS = 5
+PROBE_TIMEOUT = 30
+PROBE_CONCURRENCY = 10
 
 
-def _is_nim_v1_base(base):
-    """当前模型地址是否就是 NVIDIA 官方地址（忽略大小写 / 末尾斜杠）。"""
-    u = _url_before_query((base or "").strip()).rstrip("/").lower()
-    return u == NIM_V1_BASE.rstrip("/").lower()
-
-
-def _nim_headers(api_key=""):
-    h = {
-        "Accept": "application/json",
-        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        "Origin": "https://build.nvidia.com",
-        "Referer": "https://build.nvidia.com/models",
-        "User-Agent": NIM_UA,
-    }
-    key = (api_key or "").strip()
-    if key:
-        h["Authorization"] = "Bearer " + key
-    return h
-
-
-def _nim_err_text(e):
-    """异常 -> 可读文字；TimeoutError 之类 str() 为空时补异常类型，避免日志只剩空字符串。"""
-    s = str(e).strip() if e is not None else ""
-    name = type(e).__name__ if e is not None else "Error"
-    return ("%s: %s" % (name, s)) if s else name
-
-
-def _nim_get_json_once(url, api_key="", timeout=30):
-    status, raw, _ = http_request(url, "", "GET", timeout=timeout,
-                                  headers=_nim_headers(api_key))
-    text = (raw or b"").decode("utf-8", "replace")
-    if status >= 400:
-        e = RuntimeError("HTTP %s: %s" % (status, text[:200]))
-        e.status = status
-        raise e
-    try:
-        return json.loads(text)
-    except Exception:
-        raise RuntimeError("返回不是 JSON (HTTP %s): %s" % (status, text[:160]))
-
-
-def _nim_get_json(url, api_key="", timeout=30, retries=0):
-    """GET -> JSON；非 2xx 抛带 .status 的异常，HTTP 头按浏览器访问 build 站的方式带。
-
-    retries>0 时对网络异常 / 429 / 403 / 5xx 做指数退避重试，
-    避免 NGC 偶尔抽风一次就把整轮 NIM 检测判成失败。
-    """
-    tries = max(0, int(retries or 0)) + 1
-    last = None
-    for i in range(tries):
-        try:
-            return _nim_get_json_once(url, api_key=api_key, timeout=timeout)
-        except Exception as e:
-            last = e
-            st = int(getattr(e, "status", 0) or 0)
-            retryable = (st == 0 or st in (403, 408, 425, 429) or st >= 500)
-            if i >= tries - 1 or not retryable:
-                raise
-            time.sleep(0.8 + i * 1.2)
-    raise last
-
-
-def _nim_norm(s):
-    return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
-
-
-def fetch_nim_catalog(timeout=30):
-    """抓全 build.nvidia.com 模型目录（ENDPOINT 资源），返回 resource 列表。"""
-    out, seen = [], set()
-    page = 0
-    while True:
-        q = {
-            "query": 'orgName:"%s"' % NIM_ORG,
-            "filters": [],
-            "orderBy": [{"field": "score", "value": "DESC"}],
-            "page": page,
-            "pageSize": 24,
-            "scoredSize": 24,
+def probe_model_once(base_url, api_key, model, chat_path="/chat/completions",
+                     api_format="chat", timeout=PROBE_TIMEOUT):
+    """探测单个模型，返回 dict（不抛异常）。"""
+    url = base_url.rstrip("/") + "/" + (chat_path or "/chat/completions").lstrip("/")
+    if AF is not None:
+        payload = AF.build_payload(api_format, model, PROBE_PROMPT,
+                                   max_tokens=PROBE_MAX_TOKENS, use_stream=False,
+                                   reasoning_effort="")
+    else:
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": PROBE_PROMPT}],
+            "max_tokens": PROBE_MAX_TOKENS,
+            "stream": False,
         }
-        url = NIM_CATALOG_URL + "?" + urllib.parse.urlencode({
-            "q": json.dumps(q, separators=(",", ":")),
-            "group-labels-by-labelset": "true",
-        })
-        d = _nim_get_json(url, timeout=timeout, retries=2)
-        total = int(d.get("resultTotal") or 0)
-        total_pages = int(d.get("resultPageTotal") or 1)
-        groups = d.get("results") or []
-        g = None
-        for item in groups:
-            if isinstance(item, dict) and item.get("groupValue") == "_scored":
-                g = item
-                break
-        if g is None and groups:
-            g = groups[0]
-        items = (g or {}).get("resources") or []
-        for r in items:
-            if not isinstance(r, dict):
-                continue
-            rid = r.get("resourceId") or r.get("name")
-            if rid and rid not in seen:
-                seen.add(rid)
-                out.append(r)
-        page += 1
-        if not items or len(out) >= total or page >= total_pages:
-            break
-    return out
+    t0 = time.perf_counter()
+    try:
+        status, raw, _ = http_request(url, api_key, "POST", payload, timeout=timeout)
+        latency = int(round((time.perf_counter() - t0) * 1000))
+        text = (raw or b"").decode("utf-8", "replace")
+        if status == 200:
+            return {"status": "ok", "code": 200, "latency_ms": latency, "detail": ""}
+        return {"status": "fail", "code": status, "latency_ms": latency,
+                "detail": text[:200]}
+    except Exception as e:
+        latency = int(round((time.perf_counter() - t0) * 1000))
+        msg = (str(e).strip() or type(e).__name__)
+        return {"status": "error", "code": 0, "latency_ms": latency,
+                "detail": msg[:200]}
 
 
-def fetch_nim_spec(name, timeout=30):
-    """查 spec 判定单个模型（失败重试 1 次，404 不重试）。返回字典。"""
-    url = NIM_SPEC_BASE + urllib.parse.quote(str(name), safe="") + "/spec"
-    attempt = 0
-    while True:
-        attempt += 1
-        try:
-            spec = _nim_get_json(url, timeout=timeout)
-            attrs = spec.get("attributes")
-            if isinstance(attrs, str):
-                try:
-                    attrs = json.loads(attrs) if attrs.strip() else {}
-                except Exception:
-                    attrs = {}
-            if not isinstance(attrs, dict):
-                attrs = {}
-            pg = attrs.get("playground") if isinstance(attrs.get("playground"), dict) else {}
-            ub = attrs.get("unavailableBanner") if isinstance(attrs.get("unavailableBanner"), dict) else {}
-            banner = attrs.get("showUnavailableBanner")
-            banner = banner if isinstance(banner, bool) else None
-            return {
-                "ok": True,
-                "banner": banner,
-                "status": ("UNAVAILABLE" if banner is True else "AVAILABLE"),
-                "pg_type": str(pg.get("type") or ""),
-                "inference_path": str(spec.get("nvcfInferencePath") or ""),
-                "banner_title": str(ub.get("title") or ""),
-                "banner_message": str(ub.get("message") or ""),
-                "deprecated": bool(str(attrs.get("deprecationNotice") or "").strip()),
-                "err": "",
-            }
-        except Exception as e:
-            st = int(getattr(e, "status", 0) or 0)
-            # 网络类的失败退避后重试 1 次；404 是确定不存在，不重试
-            if attempt < 2 and st != 404:
-                time.sleep(0.5)
-                continue
-            return {
-                "ok": False,
-                "banner": None,
-                "status": "ERROR",
-                "pg_type": "",
-                "inference_path": "",
-                "banner_title": "",
-                "banner_message": "",
-                "deprecated": False,
-                "err": ("HTTP %s" % st) if st else _nim_err_text(e)[:160],
-            }
-
-
-def _nim_match_catalog(api_ids, catalog):
-    """api_id -> (目录条目 or None, 匹配方式 exact/affix/none)。"""
-    by_norm = {}
-    for c in catalog:
-        k = _nim_norm(c.get("name") or "")
-        if k and k not in by_norm:
-            by_norm[k] = c
-    keys = list(by_norm.keys())
-    res = {}
-    for api_id in api_ids:
-        raw = str(api_id)
-        base = raw.rsplit("/", 1)[-1]
-        nb = _nim_norm(base)
-        hit = by_norm.get(nb) if nb else None
-        how = "exact" if hit else "none"
-        if hit is None and nb:
-            for k in keys:
-                if nb.endswith(k) or k.endswith(nb):
-                    hit = by_norm[k]
-                    how = "affix"
-                    break
-        res[raw] = (hit, how)
-    return res
-
-
-def check_nim_models(api_ids, timeout=30, progress=None):
-    """批量判定侧边栏模型是否可调用。
-
-    返回 {api_id: {"status": "ok"|"bad"|"none", "mark": 可用/不可用/无对应页面,
-                   "pg_type": 官方 playground.type, "inference_path": ...,
-                   "note": ...}}
-    """
-    ids = [str(x) for x in (api_ids or [])]
+def probe_models(base_url, api_key, models, chat_path="/chat/completions",
+                 api_format="chat", timeout=PROBE_TIMEOUT, progress=None):
+    """并发探测一组模型（并发上限 PROBE_CONCURRENCY），返回 {model: result}。"""
+    ids = [str(m) for m in (models or [])]
     out = {}
     if not ids:
         return out
-    try:
-        catalog = fetch_nim_catalog(timeout=timeout)
-    except Exception as e:
-        raise RuntimeError("获取 NIM 模型目录失败: " + _nim_err_text(e))
-    matched = _nim_match_catalog(ids, catalog)
-
-    uniq, seen = [], set()
-    for api_id in ids:
-        hit, _how = matched[api_id]
-        nm = (hit or {}).get("name") or ""
-        if hit and nm and nm not in seen:
-            seen.add(nm)
-            uniq.append(nm)
-
-    specs = {}
-    total = len(uniq)
+    total = len(ids)
     done = 0
-    if uniq:
-        def _one(name):
-            return name, fetch_nim_spec(name, timeout=timeout)
-
-        with ThreadPoolExecutor(max_workers=6) as ex:
-            futs = [ex.submit(_one, nm) for nm in uniq]
-            for fut in as_completed(futs):
+    workers = max(1, min(PROBE_CONCURRENCY, total))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(probe_model_once, base_url, api_key, m, chat_path,
+                          api_format, timeout): m for m in ids}
+        for fut in as_completed(futs):
+            m = futs[fut]
+            try:
+                r = fut.result()
+            except Exception as e:
+                r = {"status": "error", "code": 0, "latency_ms": 0,
+                     "detail": (str(e).strip() or type(e).__name__)[:200]}
+            out[m] = r
+            done += 1
+            if progress is not None:
                 try:
-                    nm, sp = fut.result()
-                except Exception as e:
-                    nm, sp = "", {"ok": False, "status": "ERROR", "pg_type": "",
-                                  "inference_path": "", "err": str(e)[:160]}
-                if nm:
-                    specs[nm] = sp
-                done += 1
-                if progress is not None:
-                    try:
-                        progress(done, total)
-                    except Exception:
-                        pass
-
-    for api_id in ids:
-        hit, _how = matched[api_id]
-        if not hit:
-            out[api_id] = {"status": "none", "mark": _T("无对应页面"),
-                           "pg_type": "", "inference_path": "",
-                           "note": "当前 build.nvidia.com 无此模型页面"}
-            continue
-        nm = hit.get("name") or ""
-        sp = specs.get(nm) or {"ok": False, "status": "ERROR", "pg_type": "",
-                               "inference_path": "", "err": "未请求"}
-        if not sp.get("ok"):
-            out[api_id] = {"status": "bad", "mark": _T("不可用"),
-                           "pg_type": str(sp.get("pg_type") or ""),
-                           "inference_path": str(sp.get("inference_path") or ""),
-                           "note": "spec 请求失败: " + str(sp.get("err") or "")}
-            continue
-        ok = sp.get("status") == "AVAILABLE"
-        out[api_id] = {
-            "status": "ok" if ok else "bad",
-            "mark": _T("可用") if ok else _T("不可用"),
-            "pg_type": str(sp.get("pg_type") or ""),
-            "inference_path": str(sp.get("inference_path") or ""),
-            "note": "",
-        }
+                    progress(done, total)
+                except Exception:
+                    pass
     return out
 
 
@@ -1730,9 +1508,7 @@ def fmt_sec(ms, empty=""):
 def model_kind(model_id: str) -> str:
     """根据模型名判断类型（固定英文，不随界面语言变化）。
 
-    开启「NVIDIA NIM 检测」且拿到 spec 后，侧边栏「类型」列会改为官方原始
-    playground.type（chat / custom / guard / decider ...）；没开启检测或
-    未匹配到页面时显示这里的英文分类。
+    侧边栏「类型」列显示这里的英文分类（统一转小写，和官方原始类型风格一致）。
     """
     m = (model_id or "").lower()
     if any(k in m for k in ("embed", "retriev", "nvclip", "clip", "qa-4", "qa-mistral")):
@@ -1954,6 +1730,172 @@ def _worker_main():
 # --------------------------------------------------------------------------- #
 # GUI
 # --------------------------------------------------------------------------- #
+class ModelList(tk.Canvas):
+    """模型列表（自绘）：[☑] 模型名称        类型
+
+    用 Canvas 自绘而不是 ttk.Treeview：Treeview 的 tag 只能给整行同色，
+    这里只给「模型 ID」一列的文字着色（可用=绿 / 不可用=橙），
+    勾选符号和类型列保持默认色。
+    """
+
+    ROW_H = 24
+    HEAD_H = 24
+    CHK_W = 34           # 勾选列宽
+    TYPE_W = 110         # 类型列宽（面板太窄时自动隐藏）
+    NAME_GAP = 6         # 勾选列与模型名之间的间距
+    MIN_W_FOR_TYPE = 340 # 宽度不足时隐藏类型列，把空间让给模型名
+    SEL_BG = "#cce4f7"   # 单击选中行的浅蓝底色
+    OK_FG = "#0b7a3b"    # 可用 = 绿
+    BAD_FG = "#c76a00"   # 不可用 / 出错 = 橙
+    NAME_FG = "#1a1a1a"  # 无检测结果 = 默认黑
+
+    def __init__(self, master, on_toggle=None):
+        super().__init__(master, bg="#ffffff", bd=0, highlightthickness=1,
+                         highlightbackground="#a6a6a6", highlightcolor="#a6a6a6",
+                         takefocus=0)
+        self._on_toggle = on_toggle
+        self._rows = []      # [{model, kind, checked, status}] status: "" / "ok" / "bad"
+        self._offset = 0     # 纵向滚动偏移（像素）
+        self._sel = None     # 单击选中的模型（仅高亮）
+        self._font = tkfont.Font(root=self, family="Microsoft YaHei UI", size=9)
+        self._font_b = tkfont.Font(root=self, family="Microsoft YaHei UI", size=9, weight="bold")
+        self.bind("<Configure>", lambda e: self._redraw())
+        self.bind("<Button-1>", self._on_click)
+        self.bind("<Double-1>", lambda e: self._on_click(e, dbl=True))
+        self.bind("<MouseWheel>", self._on_wheel)
+        self.bind("<Button-4>", lambda e: self._scroll(-3))
+        self.bind("<Button-5>", lambda e: self._scroll(3))
+
+    # ---------------- 数据 ----------------
+    def set_rows(self, rows):
+        self._rows = list(rows)
+        self._offset = 0
+        self._sel = None
+        self._redraw()
+
+    def set_checked(self, model, checked):
+        for r in self._rows:
+            if r.get("model") == model:
+                r["checked"] = bool(checked)
+                break
+        self._redraw()
+
+    # ---------------- 布局辅助 ----------------
+    def _type_x(self, w):
+        """类型列起点 x；面板太窄时返回 None（隐藏类型列）"""
+        if w < self.MIN_W_FOR_TYPE:
+            return None
+        return w - self.TYPE_W - 2
+
+    def _fit(self, text, font, maxw):
+        """按像素宽度截断文本并补省略号"""
+        if maxw <= 0:
+            return ""
+        if font.measure(text) <= maxw:
+            return text
+        ell = "…"
+        s = text
+        while s and font.measure(s + ell) > maxw:
+            s = s[:-1]
+        return s + ell
+
+    # ---------------- 绘制 ----------------
+    def _redraw(self):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        if w <= 1 or h <= 1:
+            return
+        top = self.HEAD_H
+        body_h = max(1, h - top)
+        total = len(self._rows) * self.ROW_H
+        self._offset = max(0, min(self._offset, max(0, total - body_h)))
+        first = self._offset // self.ROW_H
+        last = min(len(self._rows), (self._offset + body_h) // self.ROW_H + 2)
+        for i in range(first, last):
+            y = top + i * self.ROW_H - self._offset
+            if y + self.ROW_H <= top:
+                continue
+            self._draw_row(self._rows[i], y, w)
+        # 表头最后画：盖住滚到表头区域上方的半行
+        self._draw_header(w)
+
+    def _draw_header(self, w):
+        top = self.HEAD_H
+        self.create_rectangle(0, 0, w, top, fill="#f4f4f4", outline="")
+        self.create_line(0, top, w, top, fill="#d0d0d0")
+        self.create_line(self.CHK_W, 4, self.CHK_W, top - 4, fill="#d9d9d9")
+        cy = top / 2.0
+        self.create_text(self.CHK_W / 2.0, cy, text=_T("选"), font=self._font_b, fill="#222222")
+        self.create_text(self.CHK_W + self.NAME_GAP, cy, text=_T("模型 ID"),
+                         font=self._font_b, fill="#222222", anchor="w")
+        type_x = self._type_x(w)
+        if type_x is not None:
+            self.create_line(type_x, 4, type_x, top - 4, fill="#d9d9d9")
+            self.create_text(type_x + 6, cy, text=_T("类型"),
+                             font=self._font_b, fill="#222222", anchor="w")
+
+    def _draw_row(self, r, y, w):
+        cy = y + self.ROW_H / 2.0
+        model = str(r.get("model") or "")
+        if self._sel == model:
+            self.create_rectangle(0, y + 1, w, y + self.ROW_H - 1, fill=self.SEL_BG, outline="")
+        # 勾选符号：固定默认色
+        self.create_text(self.CHK_W / 2.0, cy, text=(CHECK_ON if r.get("checked") else CHECK_OFF),
+                         font=self._font, fill="#222222")
+        type_x = self._type_x(w)
+        name_x = self.CHK_W + self.NAME_GAP
+        right = (type_x - 6) if type_x is not None else (w - 6)
+        name = self._fit(model, self._font, max(24, right - name_x))
+        # 只有模型名这一列按检测结果着色
+        status = r.get("status") or ""
+        if status == "ok":
+            fg = self.OK_FG
+        elif status == "bad":
+            fg = self.BAD_FG
+        else:
+            fg = self.NAME_FG
+        self.create_text(name_x, cy, text=name, font=self._font, fill=fg, anchor="w")
+        if type_x is not None:
+            self.create_text(type_x + 6, cy, text=str(r.get("kind") or ""),
+                             font=self._font, fill="#555555", anchor="w")
+
+    # ---------------- 交互 ----------------
+    def _row_at(self, ey):
+        if ey < self.HEAD_H:
+            return -1
+        idx = int((ey - self.HEAD_H + self._offset) // self.ROW_H)
+        return idx if 0 <= idx < len(self._rows) else -1
+
+    def _on_click(self, event, dbl=False):
+        idx = self._row_at(event.y)
+        if idx < 0:
+            return
+        r = self._rows[idx]
+        if dbl or event.x <= self.CHK_W:
+            if self._on_toggle:
+                self._on_toggle(r.get("model"))
+            return
+        self._sel = r.get("model")
+        self._redraw()
+
+    def _on_wheel(self, event):
+        d = getattr(event, "delta", 0) or 0
+        if not d:
+            return
+        steps = int(d / 120) if abs(d) >= 120 else (1 if d > 0 else -1)
+        self._scroll(steps * 3)
+
+    def _scroll(self, n_rows):
+        if not self._rows:
+            return
+        body_h = max(1, self.winfo_height() - self.HEAD_H)
+        max_off = max(0, len(self._rows) * self.ROW_H - body_h)
+        new = max(0, min(max_off, self._offset + n_rows * self.ROW_H))
+        if new != self._offset:
+            self._offset = new
+            self._redraw()
+
+
 class BenchApp(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -1985,9 +1927,9 @@ class BenchApp(tk.Tk):
         self.sort_state = {}             # treeview id -> (col, reverse)
         self._proc = None                # 压测工作进程
         self._stop_file = None           # 子进程的停止标记文件
-        self.nim_results = {}            # NVIDIA NIM 检测结果 {model: {...}}
-        self._nim_gen = 0                # 检测轮次代号，丢弃过期结果
-        self._nim_checking = False
+        self.probe_results = {}          # 模型检测结果 {model: {status, latency_ms, ...}}
+        self._probe_gen = 0              # 检测轮次代号，丢弃过期结果
+        self._probe_checking = False
 
         self.build_style()
         self.build_ui()
@@ -2012,12 +1954,6 @@ class BenchApp(tk.Tk):
         self.checked &= set(self.models)
         self.render_models()
         self.update_calc_label()
-        # 勾选了「NVIDIA NIM 检测」：先用缓存结果立即上色，再后台刷新一次
-        try:
-            if self.v_nim_check.get() and self.models:
-                self.after(300, self.start_nim_check)
-        except Exception:
-            pass
         # 重放器的模型下拉框也要填上缓存的模型
         if getattr(self, "replayer", None) is not None:
             try:
@@ -2060,7 +1996,7 @@ class BenchApp(tk.Tk):
         # 逐项取：某个属性不存在时只丢那一项，
         # 不能因为一个坏字段把整份状态都弄丢（曾经踩过这个坑）。
         state = {}
-        for _k in ("base", "key", "auto_v1", "nim_check", "remember", "models_path",
+        for _k in ("base", "key", "auto_v1", "remember", "models_path",
                    "chat_path", "users", "per_user", "timeout", "maxtok",
                    "effort", "stream", "skip_ns", "prompt", "random_prompt",
                    "add_suffix", "filter", "sort_col", "api_format"):
@@ -2078,7 +2014,7 @@ class BenchApp(tk.Tk):
         except Exception:
             pass
         try:
-            state["nim_results"] = dict(self.nim_results or {})
+            state["probe_results"] = dict(self.probe_results or {})
         except Exception:
             pass
         state["geo"] = geo
@@ -2095,7 +2031,7 @@ class BenchApp(tk.Tk):
             self.build_ui()
             # 恢复状态
             for k, v in state.items():
-                if k in ("models", "checked", "geo", "prompt_lib", "nim_results"):
+                if k in ("models", "checked", "geo", "prompt_lib", "probe_results"):
                     continue
                 try:
                     var = getattr(self, "v_" + k, None)
@@ -2110,16 +2046,11 @@ class BenchApp(tk.Tk):
                     self.txt_prompts.insert("1.0", "\n".join(self.v_prompt_lib))
                 except Exception:
                     pass
-            self.nim_results = dict(state.get("nim_results") or {})
+            self.probe_results = dict(state.get("probe_results") or {})
             if state.get("models"):
                 self.models = list(state["models"])
                 self.checked = set(state.get("checked") or set())
                 self.render_models()
-                try:
-                    if self.v_nim_check.get() and self.models:
-                        self.after(300, self.start_nim_check)
-                except Exception:
-                    pass
             if state.get("filter"):
                 self.v_filter.set(state["filter"])
             self.update_calc_label()
@@ -2186,7 +2117,6 @@ class BenchApp(tk.Tk):
         self.v_base = tk.StringVar()
         self.v_key = tk.StringVar()
         self.v_auto_v1 = tk.BooleanVar(value=True)
-        self.v_nim_check = tk.BooleanVar(value=False)
         self.v_remember = tk.BooleanVar(value=True)
         self.v_models_path = tk.StringVar(value="/models")
         self.v_chat_path = tk.StringVar(value="/chat/completions")
@@ -2203,9 +2133,6 @@ class BenchApp(tk.Tk):
         self.e_base = ttk.Entry(row0, textvariable=self.v_base, width=26)
         self.e_base.pack(side="left")
         ttk.Checkbutton(row0, text=_T("自动补 /v1"), variable=self.v_auto_v1).pack(side="left", padx=(8, 0))
-        # NVIDIA NIM 检测：勾上后自动查 build.nvidia.com 页面可用性，侧边栏按结果上色
-        ttk.Checkbutton(row0, text=_T("NVIDIA NIM 检测"), variable=self.v_nim_check,
-                        command=self.on_toggle_nim).pack(side="left", padx=(8, 0))
         ttk.Label(row0, text="API Key:").pack(side="left", padx=(16, 4))
         self.e_key = ttk.Entry(row0, textvariable=self.v_key, show="●")
         self.e_key.pack(side="left", fill="x", expand=True)
@@ -2232,7 +2159,10 @@ class BenchApp(tk.Tk):
                                 lambda e: self.on_change_api_format())
         self.btn_sync = ttk.Button(row1, text=_T("同步模型"), command=self.on_sync)
         self.btn_sync.pack(side="left", padx=(14, 0))
-        # 代理配置按钮：紧跟在「同步模型」右边
+        # 模型检测按钮：紧跟在「同步模型」右边
+        self.btn_probe = ttk.Button(row1, text=_T("模型检测"), command=self.on_probe)
+        self.btn_probe.pack(side="left", padx=(6, 0))
+        # 代理配置按钮：紧跟在「模型检测」右边
         self.btn_proxy = ttk.Button(row1, text=_T("代理配置"), width=_btn_w(_T("代理配置"), 9), command=self.on_proxy_config)
         self.btn_proxy.pack(side="left", padx=(6, 0))
         # 配置目录按钮：打开资源管理器并定位 config.json
@@ -2270,20 +2200,9 @@ class BenchApp(tk.Tk):
         self.v_filter.trace_add("write", lambda *a: self.on_filter())
         ttk.Entry(left, textvariable=self.v_filter).pack(fill="x", padx=6, pady=(0, 4))
 
-        cols_model = ("chk", "id", "owner")
-        self.tree_model = ttk.Treeview(left, columns=cols_model, show="headings", selectmode="extended")
-        self.tree_model.heading("chk", text=_T("选"))
-        self.tree_model.heading("id", text=_T("模型 ID"))
-        self.tree_model.heading("owner", text=_T("类型"))
-        self.tree_model.column("chk", width=40, anchor="center", stretch=False)
-        self.tree_model.column("id", width=300, stretch=True)
-        self.tree_model.column("owner", width=110, stretch=False)
-        # NVIDIA NIM 检测结果的字体色（不铺整行底色）：可调用=绿，不可用/无对应页面=警告橙
-        self.tree_model.tag_configure("nim_ok", foreground="#0b7a3b")
-        self.tree_model.tag_configure("nim_bad", foreground="#c76a00")
-        self.tree_model.pack(fill="both", expand=True, padx=6, pady=(0, 6))
-        self.tree_model.bind("<Button-1>", self.on_model_click)
-        self.tree_model.bind("<Double-1>", lambda e: self.on_model_click(e, dbl=True))
+        # 模型列表：自绘 Canvas（只给「模型 ID」列文字着色，其余列保持默认色）
+        self.model_list = ModelList(left, on_toggle=self.on_toggle_model)
+        self.model_list.pack(fill="both", expand=True, padx=6, pady=(0, 6))
         self.main_pane = main
         main.add(left, weight=1)
 
@@ -2526,7 +2445,6 @@ class BenchApp(tk.Tk):
             if not os.path.isdir(CONFIG_DIR):
                 os.makedirs(CONFIG_DIR, exist_ok=True)
             data = {"base": self.v_base.get(), "auto_v1": self.v_auto_v1.get(),
-                    "nim_check": self.v_nim_check.get(),
                     "remember": self.v_remember.get(),
                     "models_path": self.v_models_path.get(), "chat_path": self.v_chat_path.get(),
                     "api_format": self.api_format(),
@@ -2545,8 +2463,6 @@ class BenchApp(tk.Tk):
                     # 同步下来的模型（每次同步覆盖旧的）
                     "models": list(self.models),
                     "checked": sorted(self.checked),
-                    # NIM 检测缓存：下次打开先按缓存上色，再后台刷新
-                    "nim": (self.nim_results if self.v_nim_check.get() else {}),
                     "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}
             if self.v_remember.get():
                 k = (self.v_key.get() or "").strip()
@@ -2581,11 +2497,6 @@ class BenchApp(tk.Tk):
         self.v_base.set(c.get("base", ""))
         self.v_key.set(c.get("key", ""))
         self.v_auto_v1.set(c.get("auto_v1", True))
-        self.v_nim_check.set(c.get("nim_check", False))
-        try:
-            self.nim_results = dict(c.get("nim") or {}) if self.v_nim_check.get() else {}
-        except Exception:
-            self.nim_results = {}
         self.v_remember.set(c.get("remember", True))
         self.v_models_path.set(c.get("models_path", "/models"))
         self.v_chat_path.set(c.get("chat_path", "/chat/completions"))
@@ -2893,64 +2804,16 @@ class BenchApp(tk.Tk):
 
     # ---------------- 同步模型 ----------------
     def on_sync(self):
-        if self.running:
+        if self.running or getattr(self, "_probe_checking", False):
             return
         try:
             base = self.base_url()
         except Exception as e:
             _alert(self, _T("提示"), str(e))
             return
-        # 勾选了 NIM 检测、且当前模型地址不是 NVIDIA 官方地址：询问是否本次用
-        # 内置 NVIDIA 地址 + Key 同步官方模型列表（一次性使用，不修改界面输入）。
-        use_builtin = False
-        if self.v_nim_check.get() and not _is_nim_v1_base(base):
-            # 弹窗还没确认之前，先作废正在跑的 NIM 检测并清掉旧列表的结果：
-            # 否则这个对话框还开着，后台已经拿旧地址的模型把检测跑完了，
-            # 让人以为「没点确认就测完了」。同步完成后会自动重新检测。
-            self._nim_gen = getattr(self, "_nim_gen", 0) + 1
-            self._nim_checking = False
-            self.nim_results = {}
-            try:
-                self.render_models()
-                self.lbl_status.configure(text=_T("等待确认同步方式..."))
-            except Exception:
-                pass
-            msg = "\n".join([
-                _T("当前模型地址不是 NVIDIA 官方地址:"),
-                base,
-                "",
-                _T("是否使用内置 NVIDIA Key 自动连接以下地址抓取最新模型？"),
-                NIM_V1_BASE,
-                "",
-                _T("是：本次改用内置地址与 Key 同步（不修改当前设置）"),
-                _T("否：仍用当前地址同步"),
-                _T("取消：暂不同步"),
-            ])
-            ans = ask_three(self, _T("NVIDIA NIM"), msg)
-            if ans == "cancel":
-                # 取消同步：恢复对现有列表的检测（刚才被作废了一轮）
-                try:
-                    self.lbl_status.configure(text=_T("已取消同步"))
-                except Exception:
-                    pass
-                self.start_nim_check()
-                return
-            if ans == "yes":
-                # 一次性：只影响这一次同步/检测；输入框、配置里的模型地址和 Key
-                # 一律不动，中断后你还是原来的 sub2api / 中转站设置
-                use_builtin = True
-                base = NIM_V1_BASE
-                try:
-                    self.log(_T("本次使用内置 NVIDIA 地址同步: %s（不修改当前设置）") % base)
-                except Exception:
-                    pass
         # 注意：tkinter 控件不是线程安全的，必须在主线程读完再传给工作线程
-        if use_builtin:
-            api_key = NIM_BUILTIN_KEY
-            models_path = "/models"
-        else:
-            api_key = self.v_key.get()
-            models_path = self.v_models_path.get()
+        api_key = self.v_key.get()
+        models_path = self.v_models_path.get()
         self.btn_sync.configure(state="disabled")
         self.lbl_status.configure(text=_T("同步模型中..."))
         self.log(_T("同步模型: %s%s") % (base, models_path))
@@ -2964,150 +2827,112 @@ class BenchApp(tk.Tk):
 
         threading.Thread(target=work, daemon=True).start()
 
-    # ---------------- NVIDIA NIM 检测 ----------------
-    def on_toggle_nim(self):
-        """「NVIDIA NIM 检测」勾选框回调：勾上自动跑检测，取消立即恢复原样。"""
-        if self.v_nim_check.get():
-            self.start_nim_check()
+    # ---------------- 模型检测（真实对话探测） ----------------
+    def on_probe(self):
+        """点击「模型检测」：对当前列表逐个真实调用一次最小对话请求。"""
+        if self.running or getattr(self, "_probe_checking", False):
             return
-        # 取消勾选：作废正在跑的检测，清掉标记，侧边栏恢复未识别状态
-        self._nim_gen = getattr(self, "_nim_gen", 0) + 1
-        self._nim_checking = False
-        self.nim_results = {}
-        try:
-            self.render_models()
-        except Exception:
-            pass
-        try:
-            self.lbl_status.configure(text=_T("NIM 检测已关闭"))
-        except Exception:
-            pass
-        self.save_config()
-
-    def start_nim_check(self):
-        """后台跑一轮 NIM 可用性检测（目录 + 每个模型的 spec）。"""
-        try:
-            if not self.v_nim_check.get():
-                return
-        except Exception:
-            return
-        models = list(self.models)
-        self._nim_gen = getattr(self, "_nim_gen", 0) + 1
-        gen = self._nim_gen
-        # 注意：不要在这里清空 nim_results —— 检测失败时保留上一次的结果，
-        # 新结果回来（nim_done）再整体替换；首次检测时本来就是空字典。
-        self._nim_checking = True
-        try:
-            self.render_models()
-        except Exception:
-            pass
-        if not models:
+        if not self.models:
             try:
-                self.lbl_status.configure(text=_T("NIM 检测: 暂无可检测的模型"))
+                self.lbl_status.configure(text=_T("模型检测: 暂无可检测的模型"))
             except Exception:
                 pass
             return
         try:
-            self.lbl_status.configure(text=_T("NIM 检测中: %d/%d") % (0, len(models)))
-            self.log(_T("开始 NVIDIA NIM 可用性检测: %d 个模型") % len(models))
+            base = self.base_url()
+        except Exception as e:
+            _alert(self, _T("提示"), str(e))
+            return
+        api_key = (self.v_key.get() or "").strip()
+        chat_path = (self.v_chat_path.get() or "/chat/completions").strip()
+        fmt = self.api_format()
+        models = list(self.models)
+        self._probe_gen = getattr(self, "_probe_gen", 0) + 1
+        gen = self._probe_gen
+        self._probe_checking = True
+        self.probe_results = {}
+        try:
+            self.render_models()
+            self.btn_probe.configure(state="disabled")
+            self.lbl_status.configure(text=_T("模型检测中: %d/%d") % (0, len(models)))
+            self.log(_T("开始模型检测: %d 个模型（真实对话探测）") % len(models))
         except Exception:
             pass
 
         def work():
             try:
-                res = check_nim_models(
-                    models,
+                res = probe_models(
+                    base, api_key, models, chat_path=chat_path,
+                    api_format=fmt, timeout=PROBE_TIMEOUT,
                     progress=lambda d, t: self._q.put(
-                        ("nim_progress", {"gen": gen, "done": d, "total": t})))
-                self._q.put(("nim_done", {"gen": gen, "results": res}))
+                        ("probe_progress", {"gen": gen, "done": d, "total": t})))
+                self._q.put(("probe_done", {"gen": gen, "results": res}))
             except Exception as e:
-                self._q.put(("nim_error", {"gen": gen, "error": _nim_err_text(e)}))
+                msg = str(e).strip() or type(e).__name__
+                self._q.put(("probe_error", {"gen": gen, "error": msg}))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _handle_nim_msg(self, kind, payload):
+    def _handle_probe_msg(self, kind, payload):
         payload = payload if isinstance(payload, dict) else {}
-        if payload.get("gen") != getattr(self, "_nim_gen", 0):
-            return  # 过期轮次（已取消或已重新发起）
-        if kind == "nim_progress":
+        if payload.get("gen") != getattr(self, "_probe_gen", 0):
+            return  # 过期轮次（同步覆盖了新列表或重新发起）
+        if kind == "probe_progress":
             try:
                 self.lbl_status.configure(
-                    text=_T("NIM 检测中: %d/%d") % (int(payload.get("done") or 0),
-                                                    int(payload.get("total") or 0)))
+                    text=_T("模型检测中: %d/%d") % (int(payload.get("done") or 0),
+                                                   int(payload.get("total") or 0)))
             except Exception:
                 pass
-        elif kind == "nim_done":
+        elif kind == "probe_done":
             res = payload.get("results") or {}
-            self.nim_results = res if isinstance(res, dict) else {}
-            self._nim_checking = False
+            self.probe_results = res if isinstance(res, dict) else {}
+            self._probe_checking = False
             try:
                 self.render_models()
             except Exception:
                 pass
-            ok = sum(1 for v in self.nim_results.values() if v.get("status") == "ok")
-            bad = sum(1 for v in self.nim_results.values() if v.get("status") == "bad")
-            none = sum(1 for v in self.nim_results.values() if v.get("status") == "none")
+            ok = sum(1 for v in self.probe_results.values() if v.get("status") == "ok")
+            bad = len(self.probe_results) - ok
             try:
-                # 进度条分母只算匹配到页面的模型（无对应页面的不用请求 spec），
-                # 完成提示里把「无对应页面」也列出来，避免和同步数对不上疑惑
-                if none:
-                    self.lbl_status.configure(
-                        text=_T("NIM 检测完成: 可用 %d / 不可用 %d / 无对应页面 %d")
-                        % (ok, bad, none))
-                else:
-                    self.lbl_status.configure(
-                        text=_T("NIM 检测完成: 可用 %d / 不可用 %d") % (ok, bad))
-                self.log(_T("NIM 检测完成: 可用 %d / 不可用 %d / 无对应页面 %d")
-                         % (ok, bad, none))
+                self.lbl_status.configure(
+                    text=_T("模型检测完成: 可用 %d / 不可用 %d") % (ok, bad))
+                self.log(_T("模型检测完成: 可用 %d / 不可用 %d") % (ok, bad))
             except Exception:
                 pass
             try:
-                self.save_config()
+                self.btn_probe.configure(state="normal")
             except Exception:
                 pass
-        elif kind == "nim_error":
-            self._nim_checking = False
+        elif kind == "probe_error":
+            self._probe_checking = False
             msg = str(payload.get("error") or "").strip()
-            # 失败时保留上一轮结果（如果配置里有缓存），侧边栏不清空
             try:
-                if self.nim_results:
-                    self.render_models()
+                self.btn_probe.configure(state="normal")
             except Exception:
                 pass
             try:
                 short = msg.replace("\n", " ")[:80]
                 self.lbl_status.configure(
-                    text=_T("NIM 检测失败") + ((": " + short) if short else ""))
-                self.log(_T("NIM 检测失败: %s") % msg)
+                    text=_T("模型检测失败") + ((": " + short) if short else ""))
+                self.log(_T("模型检测失败: %s") % msg)
             except Exception:
                 pass
 
     # ---------------- 模型列表交互 ----------------
-    def on_model_click(self, event, dbl=False):
-        if self.tree_model.identify_region(event.x, event.y) != "cell":
+    def on_toggle_model(self, mid):
+        """在模型列表里点勾选框 / 双击该行：切换该模型勾选状态。"""
+        if not mid:
             return
-        row = self.tree_model.identify_row(event.y)
-        if not row:
-            return
-        col = self.tree_model.identify_column(event.x)
-        if col == "#1":  # 勾选列
-            mid = self.tree_model.set(row, "id")
-            if mid in self.checked:
-                self.checked.discard(mid)
-                self.tree_model.set(row, "chk", CHECK_OFF)
-            else:
-                self.checked.add(mid)
-                self.tree_model.set(row, "chk", CHECK_ON)
-            self.update_count_label()
-        elif dbl:
-            mid = self.tree_model.set(row, "id")
-            if mid in self.checked:
-                self.checked.discard(mid)
-                self.tree_model.set(row, "chk", CHECK_OFF)
-            else:
-                self.checked.add(mid)
-                self.tree_model.set(row, "chk", CHECK_ON)
-            self.update_count_label()
+        if mid in self.checked:
+            self.checked.discard(mid)
+        else:
+            self.checked.add(mid)
+        try:
+            self.model_list.set_checked(mid, mid in self.checked)
+        except Exception:
+            pass
+        self.update_count_label()
 
     def visible_models(self):
         f = (self.filter_text or "").strip().lower()
@@ -3121,52 +2946,41 @@ class BenchApp(tk.Tk):
 
     def render_models(self):
         keep_open = {m for m in self.models if m in self.checked}
-        self.tree_model.delete(*self.tree_model.get_children())
-        # 只有勾选了「NVIDIA NIM 检测」才应用检测结果（上色 + 官方类型）；
-        # 不勾选时和原来一样，只是类型列改成英文分类
-        use_nim = False
-        try:
-            use_nim = bool(self.v_nim_check.get())
-        except Exception:
-            use_nim = False
-        nim = self.nim_results if use_nim else {}
+        probe = self.probe_results if isinstance(self.probe_results, dict) else {}
         rows = self.visible_models()
 
         def _kind_of(mm):
-            info = nim.get(mm)
-            if info and info.get("pg_type"):
-                # 官方原始 playground.type（chat / custom / guard / decider ...）
-                return str(info["pg_type"]).strip()
-            # 未匹配到页面的模型用英文分类兜底；统一小写，和官方原始类型同一风格，
-            # 避免 Chat / chat 被当成两种类型分成两堆
-            return model_kind(mm).lower()
+            # 统一小写，和官方原始类型同一风格，避免 Chat / chat 分成两堆
+            return (model_kind(mm) or "").lower()
 
-        # 类型分组：先按颜色分层（可用的绿色全在最前，其余橙色在后），
-        # 每层内按类型聚合（chat / custom / embedding / guard ...），
-        # 同类型里可用优先于无页面优先于不可用，最后按模型名排，避免同类型散落
+        # 类型分组：有检测结果时先按状态分层（可用全在最前，不可用在/未在后），
+        # 每层内按类型聚合（chat / embedding / multimodal / ...），再按模型名排序
         kinds = {m: _kind_of(m) for m in rows}
 
         def _sort_key(mm):
-            info = nim.get(mm) or {}
+            info = probe.get(mm) or {}
             st = info.get("status")
-            if nim:
+            if probe:
                 top = 0 if st == "ok" else 1
-                sub = self._NIM_RANK.get(st, 3)
+                sub = 0 if st == "ok" else 1
             else:
                 top, sub = 0, 0
-            return (top, (kinds.get(mm) or "").lower(), sub, mm.lower())
+            return (top, (kinds.get(mm) or ""), sub, mm.lower())
 
         rows = sorted(rows, key=_sort_key)
+        view = []
         for m in rows:
-            kind = kinds.get(m) or model_kind(m)
-            tag = ""
-            info = nim.get(m)
+            info = probe.get(m)
+            status = ""
             if info:
-                tag = "nim_ok" if info.get("status") == "ok" else "nim_bad"
-            self.tree_model.insert(
-                "", "end",
-                values=(CHECK_ON if m in keep_open else CHECK_OFF, m, kind),
-                tags=(tag,) if tag else ())
+                status = "ok" if info.get("status") == "ok" else "bad"
+            view.append({
+                "model": m,
+                "kind": kinds.get(m) or model_kind(m),
+                "checked": m in keep_open,
+                "status": status,
+            })
+        self.model_list.set_rows(view)
         self.update_count_label()
         # 重放器的模型下拉框跟侧边栏共用 app.models —— 侧边栏一变就同步过去，
         # 所以重放器页不需要「刷新模型」按钮。
@@ -3675,9 +3489,6 @@ class BenchApp(tk.Tk):
             self.log(_T("已复制 %d 个字符到剪贴板") % len(text))
         except Exception as e:
             self.log(_T("复制失败: %s") % e)
-
-    # NIM 检测模式下的排序权重：可用最前，其次无对应页面，最后不可用，未知垫底
-    _NIM_RANK = {"ok": 0, "none": 1, "bad": 2}
 
     # 需要按数值排序的字段
     NUMERIC_FIELDS = {
@@ -4250,9 +4061,9 @@ class BenchApp(tk.Tk):
     def _handle_msg(self, msg):
         # 统一格式：(kind, payload, extra, total, run_id)
         kind = msg[0]
-        # NIM 检测消息（后台线程 put 进来的进度/结果），不走 run_id 过滤
-        if kind in ("nim_progress", "nim_done", "nim_error"):
-            self._handle_nim_msg(kind, msg[1] if len(msg) > 1 else None)
+        # 模型检测消息（后台线程 put 进来的进度/结果），不走 run_id 过滤
+        if kind in ("probe_progress", "probe_done", "probe_error"):
+            self._handle_probe_msg(kind, msg[1] if len(msg) > 1 else None)
             return
         # 重放器消息格式不同（自己带 run_id），先转给重放器处理
         if kind and kind.startswith("replay_"):
@@ -4291,19 +4102,16 @@ class BenchApp(tk.Tk):
                 old_checked = set(self.checked)
                 self.models = payload
                 self.checked = old_checked & set(self.models)
-                # 旧检测结果里只保留新列表还在的模型，先按旧结果上色，
-                # 随后若勾了 NIM 检测会自动刷新一轮（失败也不丢旧色）
-                keep_ids = set(self.models)
-                self.nim_results = {k: v for k, v in (self.nim_results or {}).items()
-                                    if k in keep_ids}
+                # 新列表作废旧检测结果；进行中的检测也作废（迟到结果按代号丢弃）
+                self._probe_gen = getattr(self, "_probe_gen", 0) + 1
+                self._probe_checking = False
+                self.probe_results = {}
                 self.render_models()
-                # 勾选了 NIM 检测：同步完自动对新列表跑一遍
-                if self.v_nim_check.get():
-                    self.start_nim_check()
                 # 立即落盘，下次打开可直接开测
                 self.save_config()
                 self.lbl_status.configure(text=_T("已同步 %d 个模型") % len(payload))
                 self.btn_sync.configure(state="normal")
+                self.btn_probe.configure(state="normal")
                 # 重放器的模型下拉框同步更新
                 if self.replayer is not None:
                     try:
