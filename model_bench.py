@@ -1883,7 +1883,8 @@ class ModelList(tk.Canvas):
         if not d:
             return
         steps = int(d / 120) if abs(d) >= 120 else (1 if d > 0 else -1)
-        self._scroll(steps * 3)
+        # Windows 下滚轮上滑 delta>0，应显示更靠前的行（offset 减小），故取负
+        self._scroll(-steps * 3)
 
     def _scroll(self, n_rows):
         if not self._rows:
