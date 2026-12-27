@@ -1728,6 +1728,463 @@ def _worker_main():
 
 
 # --------------------------------------------------------------------------- #
+# 系统托盘 & 单实例（仅 Windows 生效；全部 ctypes 调用，无第三方依赖）
+#
+# 行为：
+#   - 标题栏 X / Alt+F4 → 隐藏到右下角托盘，程序继续在后台运行
+#   - 托盘左键单击/双击 → 重新显示主界面
+#   - 托盘右键 → 菜单「显示主界面 / 退出」，点「退出」才真正退出
+#   - 单实例互斥量：第二次启动不会再开窗口，只唤醒已有实例显示主界面
+# --------------------------------------------------------------------------- #
+_TRAY_MUTEX_NAME = "Local\\ModelBench_SingleInstance_v1"
+_TRAY_EVENT_NAME = "Local\\ModelBench_ShowEvent_v1"
+
+_k32 = _user32 = _shell32 = None
+_single_mutex_handle = None      # 进程存活期间必须一直持有，不能释放
+_show_event_handle = None
+
+if os.name == "nt" and ctypes is not None:
+    try:
+        from ctypes import wintypes as _wt
+        _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _user32 = ctypes.WinDLL("user32", use_last_error=True)
+        _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    except Exception:
+        _k32 = _user32 = _shell32 = None
+
+_TrayIcon = None    # 非 Windows 时为 None，界面自动退化为「关闭即退出」
+
+
+if _k32 is not None:
+    class _GUID(ctypes.Structure):
+        _fields_ = [("Data1", _wt.DWORD), ("Data2", _wt.WORD),
+                    ("Data3", _wt.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+    class _NOTIFYICONDATAW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", _wt.DWORD),
+            ("hWnd", _wt.HWND),
+            ("uID", _wt.UINT),
+            ("uFlags", _wt.UINT),
+            ("uCallbackMessage", _wt.UINT),
+            ("hIcon", _wt.HICON),
+            ("szTip", ctypes.c_wchar * 128),
+            ("dwState", _wt.DWORD),
+            ("dwStateMask", _wt.DWORD),
+            ("szInfo", ctypes.c_wchar * 256),
+            ("uTimeoutOrVersion", _wt.UINT),
+            ("szInfoTitle", ctypes.c_wchar * 64),
+            ("dwInfoFlags", _wt.DWORD),
+            ("guidItem", _GUID),
+            ("hBalloonIcon", _wt.HICON),
+        ]
+
+    class _WNDCLASSEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", _wt.UINT),
+            ("style", _wt.UINT),
+            ("lpfnWndProc", ctypes.WINFUNCTYPE(ctypes.c_ssize_t, _wt.HWND, _wt.UINT,
+                                               _wt.WPARAM, _wt.LPARAM)),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", _wt.HINSTANCE),
+            ("hIcon", _wt.HICON),
+            ("hCursor", _wt.HANDLE),
+            ("hbrBackground", _wt.HBRUSH),
+            ("lpszMenuName", _wt.LPCWSTR),
+            ("lpszClassName", _wt.LPCWSTR),
+            ("hIconSm", _wt.HICON),
+        ]
+
+    def _setup_win32_protos():
+        """统一声明 Win32 函数参数类型：64 位下不声明 argtypes 会把句柄截断成 32 位。"""
+        k32, u32, sh32 = _k32, _user32, _shell32
+        PTR = ctypes.c_size_t   # UINT_PTR（菜单项 ID 等指针宽度整数）
+        k32.CreateMutexW.argtypes = [_wt.LPVOID, _wt.BOOL, _wt.LPCWSTR]
+        k32.CreateMutexW.restype = _wt.HANDLE
+        k32.CloseHandle.argtypes = [_wt.HANDLE]
+        k32.CloseHandle.restype = _wt.BOOL
+        k32.CreateEventW.argtypes = [_wt.LPVOID, _wt.BOOL, _wt.BOOL, _wt.LPCWSTR]
+        k32.CreateEventW.restype = _wt.HANDLE
+        k32.OpenEventW.argtypes = [_wt.DWORD, _wt.BOOL, _wt.LPCWSTR]
+        k32.OpenEventW.restype = _wt.HANDLE
+        k32.SetEvent.argtypes = [_wt.HANDLE]
+        k32.SetEvent.restype = _wt.BOOL
+        k32.WaitForSingleObject.argtypes = [_wt.HANDLE, _wt.DWORD]
+        k32.WaitForSingleObject.restype = _wt.DWORD
+        k32.GetModuleHandleW.argtypes = [_wt.LPCWSTR]
+        k32.GetModuleHandleW.restype = _wt.HMODULE
+        k32.GetModuleFileNameW.argtypes = [_wt.HMODULE, _wt.LPWSTR, _wt.DWORD]
+        k32.GetModuleFileNameW.restype = _wt.DWORD
+        u32.DefWindowProcW.argtypes = [_wt.HWND, _wt.UINT, _wt.WPARAM, _wt.LPARAM]
+        u32.DefWindowProcW.restype = ctypes.c_ssize_t
+        u32.CreateWindowExW.argtypes = [_wt.DWORD, _wt.LPCWSTR, _wt.LPCWSTR, _wt.DWORD,
+                                        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                        _wt.HWND, _wt.HMENU, _wt.HINSTANCE, _wt.LPVOID]
+        u32.CreateWindowExW.restype = _wt.HWND
+        u32.DestroyWindow.argtypes = [_wt.HWND]
+        u32.DestroyWindow.restype = _wt.BOOL
+        u32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+        u32.RegisterClassExW.restype = _wt.ATOM
+        u32.UnregisterClassW.argtypes = [_wt.LPCWSTR, _wt.HINSTANCE]
+        u32.UnregisterClassW.restype = _wt.BOOL
+        u32.GetMessageW.argtypes = [ctypes.POINTER(_wt.MSG), _wt.HWND, _wt.UINT, _wt.UINT]
+        u32.GetMessageW.restype = ctypes.c_int
+        u32.TranslateMessage.argtypes = [ctypes.POINTER(_wt.MSG)]
+        u32.DispatchMessageW.argtypes = [ctypes.POINTER(_wt.MSG)]
+        u32.DispatchMessageW.restype = ctypes.c_ssize_t
+        u32.PostQuitMessage.argtypes = [ctypes.c_int]
+        u32.PostMessageW.argtypes = [_wt.HWND, _wt.UINT, _wt.WPARAM, _wt.LPARAM]
+        u32.PostMessageW.restype = _wt.BOOL
+        u32.SetForegroundWindow.argtypes = [_wt.HWND]
+        u32.GetCursorPos.argtypes = [ctypes.POINTER(_wt.POINT)]
+        u32.CreatePopupMenu.argtypes = []
+        u32.CreatePopupMenu.restype = _wt.HMENU
+        u32.AppendMenuW.argtypes = [_wt.HMENU, _wt.UINT, PTR, _wt.LPCWSTR]
+        u32.AppendMenuW.restype = _wt.BOOL
+        u32.TrackPopupMenu.argtypes = [_wt.HMENU, _wt.UINT, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_int, _wt.HWND, _wt.LPVOID]
+        u32.TrackPopupMenu.restype = ctypes.c_int
+        u32.DestroyMenu.argtypes = [_wt.HMENU]
+        u32.DestroyMenu.restype = _wt.BOOL
+        u32.LoadIconW.argtypes = [_wt.HINSTANCE, ctypes.c_void_p]
+        u32.LoadIconW.restype = _wt.HICON
+        u32.DestroyIcon.argtypes = [_wt.HICON]
+        u32.DestroyIcon.restype = _wt.BOOL
+        u32.RegisterWindowMessageW.argtypes = [_wt.LPCWSTR]
+        u32.RegisterWindowMessageW.restype = _wt.UINT
+        sh32.Shell_NotifyIconW.argtypes = [_wt.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
+        sh32.Shell_NotifyIconW.restype = _wt.BOOL
+        sh32.ExtractIconExW.argtypes = [_wt.LPCWSTR, ctypes.c_int,
+                                        ctypes.POINTER(_wt.HICON), ctypes.POINTER(_wt.HICON),
+                                        _wt.UINT]
+        sh32.ExtractIconExW.restype = _wt.UINT
+
+    _setup_win32_protos()
+
+    class _TrayIcon(object):
+        """系统托盘图标：后台线程建隐藏窗口 + Shell_NotifyIconW + 自己的消息循环。
+
+        回调只调用传入的 Python 函数（外部只往 Tk 主线程队列投消息），
+        绝不在这个线程里碰 tkinter 控件。
+        """
+
+        WM_TRAY = 0x8001          # WM_APP + 1，托盘回调消息
+        CMD_SHOW = 1
+        CMD_QUIT = 2
+        TRAY_ID = 1
+
+        def __init__(self, tip, menu_show, menu_quit, on_show, on_quit):
+            self.tip = str(tip or "model-bench")
+            self.menu_show = str(menu_show or "Show")
+            self.menu_quit = str(menu_quit or "Exit")
+            self._on_show = on_show
+            self._on_quit = on_quit
+            self.hwnd = None
+            self._hicon = None
+            self._thread = None
+            self._ready = threading.Event()
+            self._ok = False
+            self._cls_name = "ModelBenchTrayWnd"
+            self._wndproc_ref = None      # 持有回调引用，防止被 GC 回收
+            self._taskbar_created = 0
+
+        # ---------------- 对外接口 ----------------
+        def start(self, timeout=3.0):
+            if _k32 is None or _user32 is None or _shell32 is None:
+                return False
+            self._thread = threading.Thread(target=self._run, name="tray-icon", daemon=True)
+            self._thread.start()
+            self._ready.wait(timeout)
+            return bool(self._ok and self.alive)
+
+        @property
+        def alive(self):
+            t = self._thread
+            return bool(self._ok and t is not None and t.is_alive())
+
+        def notify(self, title, text):
+            """气泡提示（Win11 显示为系统通知）；失败不影响功能。"""
+            if not self.hwnd:
+                return False
+            try:
+                nid = _NOTIFYICONDATAW()
+                nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+                nid.hWnd = self.hwnd
+                nid.uID = self.TRAY_ID
+                nid.uFlags = 0x0010          # NIF_INFO
+                nid.szInfoTitle = str(title or "")[:63]
+                nid.szInfo = str(text or "")[:255]
+                nid.dwInfoFlags = 0x1       # NIIF_INFO
+                return bool(_shell32.Shell_NotifyIconW(1, ctypes.byref(nid)))  # NIM_MODIFY
+            except Exception:
+                return False
+
+        def set_labels(self, tip=None, menu_show=None, menu_quit=None):
+            """切换语言后更新托盘悬停提示与右键菜单文案（线程安全）。"""
+            if menu_show is not None:
+                self.menu_show = str(menu_show)
+            if menu_quit is not None:
+                self.menu_quit = str(menu_quit)
+            if tip is not None:
+                self.tip = str(tip)[:127]
+                self._update_tip()
+
+        def _update_tip(self):
+            if not self.hwnd:
+                return
+            try:
+                nid = _NOTIFYICONDATAW()
+                nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+                nid.hWnd = self.hwnd
+                nid.uID = self.TRAY_ID
+                nid.uFlags = 0x0004          # NIF_TIP
+                nid.szTip = self.tip
+                _shell32.Shell_NotifyIconW(1, ctypes.byref(nid))   # NIM_MODIFY
+            except Exception:
+                pass
+
+        def stop(self):
+            """让托盘线程退出（移除图标、结束消息循环）。"""
+            try:
+                if self.hwnd:
+                    _user32.PostMessageW(self.hwnd, 0x0010, 0, 0)   # WM_CLOSE
+            except Exception:
+                pass
+            t = self._thread
+            if t is not None and t.is_alive():
+                t.join(timeout=1.0)
+
+        # ---------------- 线程内部 ----------------
+        def _run(self):
+            u32 = _user32
+            ok = False
+            hinst = None
+            registered = False
+            try:
+                self._taskbar_created = u32.RegisterWindowMessageW("TaskbarCreated") or 0
+                hinst = _k32.GetModuleHandleW(None)
+                self._hicon = self._load_icon()
+                WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, _wt.HWND, _wt.UINT,
+                                             _wt.WPARAM, _wt.LPARAM)
+                self._wndproc_ref = WNDPROC(self._wndproc)
+                wc = _WNDCLASSEXW()
+                wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+                wc.lpfnWndProc = self._wndproc_ref
+                wc.hInstance = hinst
+                wc.lpszClassName = self._cls_name
+                registered = bool(u32.RegisterClassExW(ctypes.byref(wc)))
+                self.hwnd = u32.CreateWindowExW(0, self._cls_name, self._cls_name, 0,
+                                                0, 0, 0, 0, None, None, hinst, None)
+                ok = bool(self.hwnd) and self._add_icon()
+            except Exception:
+                ok = False
+            self._ok = ok
+            self._ready.set()
+            if not ok:
+                if registered and hinst:
+                    try:
+                        u32.UnregisterClassW(self._cls_name, hinst)
+                    except Exception:
+                        pass
+                return
+            try:
+                msg = _wt.MSG()
+                while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                    u32.TranslateMessage(ctypes.byref(msg))
+                    u32.DispatchMessageW(ctypes.byref(msg))
+            except Exception:
+                pass
+            finally:
+                self._remove_icon()
+                if registered and hinst:
+                    try:
+                        u32.UnregisterClassW(self._cls_name, hinst)
+                    except Exception:
+                        pass
+
+        def _load_icon(self):
+            # 优先取 exe 自带图标；取不到（例如 python 直接跑、或 exe 无图标资源）用系统默认图标
+            try:
+                buf = ctypes.create_unicode_buffer(1024)
+                _k32.GetModuleFileNameW(None, buf, 1024)
+                large = _wt.HICON()
+                small = _wt.HICON()
+                n = _shell32.ExtractIconExW(buf.value, 0, ctypes.byref(large),
+                                            ctypes.byref(small), 1)
+                if small.value:
+                    try:
+                        _user32.DestroyIcon(small.value)
+                    except Exception:
+                        pass
+                if n and large.value:
+                    return large.value
+            except Exception:
+                pass
+            try:
+                return _user32.LoadIconW(None, ctypes.c_void_p(32512))   # IDI_APPLICATION
+            except Exception:
+                return None
+
+        def _add_icon(self):
+            try:
+                nid = _NOTIFYICONDATAW()
+                nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+                nid.hWnd = self.hwnd
+                nid.uID = self.TRAY_ID
+                nid.uFlags = 0x0001 | 0x0002 | 0x0004   # NIF_MESSAGE | NIF_ICON | NIF_TIP
+                nid.uCallbackMessage = self.WM_TRAY
+                nid.hIcon = self._hicon or None
+                nid.szTip = self.tip[:127]
+                return bool(_shell32.Shell_NotifyIconW(0, ctypes.byref(nid)))  # NIM_ADD
+            except Exception:
+                return False
+
+        def _remove_icon(self):
+            if not self.hwnd:
+                return
+            try:
+                nid = _NOTIFYICONDATAW()
+                nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+                nid.hWnd = self.hwnd
+                nid.uID = self.TRAY_ID
+                _shell32.Shell_NotifyIconW(2, ctypes.byref(nid))   # NIM_DELETE
+            except Exception:
+                pass
+
+        def _wndproc(self, hwnd, msg, wparam, lparam):
+            try:
+                if msg == self.WM_TRAY:
+                    ev = int(lparam) & 0xFFFF
+                    if ev in (0x0202, 0x0203):              # WM_LBUTTONUP / WM_LBUTTONDBLCLK
+                        self._fire(self._on_show)
+                    elif ev in (0x0205, 0x007B):            # WM_RBUTTONUP / WM_CONTEXTMENU
+                        self._popup_menu(hwnd)
+                    return 0
+                if self._taskbar_created and msg == self._taskbar_created:
+                    # 资源管理器重启后托盘图标会消失，收到广播重新加回来
+                    self._add_icon()
+                    return 0
+                if msg == 0x0010:                           # WM_CLOSE
+                    self._remove_icon()
+                    _user32.DestroyWindow(hwnd)
+                    return 0
+                if msg == 0x0002:                           # WM_DESTROY
+                    _user32.PostQuitMessage(0)
+                    return 0
+            except Exception:
+                pass
+            return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        def _fire(self, cb):
+            try:
+                if cb is not None:
+                    cb()
+            except Exception:
+                pass
+
+        def _popup_menu(self, hwnd):
+            u32 = _user32
+            menu = None
+            try:
+                menu = u32.CreatePopupMenu()
+                u32.AppendMenuW(menu, 0x0000, self.CMD_SHOW, self.menu_show)   # MF_STRING
+                u32.AppendMenuW(menu, 0x0800, 0, None)                         # MF_SEPARATOR
+                u32.AppendMenuW(menu, 0x0000, self.CMD_QUIT, self.menu_quit)
+                pt = _wt.POINT()
+                u32.GetCursorPos(ctypes.byref(pt))
+                u32.SetForegroundWindow(hwnd)
+                cmd = u32.TrackPopupMenu(menu, 0x0100 | 0x0002,  # TPM_RETURNCMD | TPM_RIGHTBUTTON
+                                         pt.x, pt.y, 0, hwnd, None)
+                u32.PostMessageW(hwnd, 0x0000, 0, 0)             # WM_NULL：菜单关闭后正确失去焦点
+                if cmd == self.CMD_SHOW:
+                    self._fire(self._on_show)
+                elif cmd == self.CMD_QUIT:
+                    self._fire(self._on_quit)
+            except Exception:
+                pass
+            finally:
+                if menu:
+                    try:
+                        u32.DestroyMenu(menu)
+                    except Exception:
+                        pass
+
+    _TrayIcon = _TrayIcon
+
+
+def _acquire_single_instance():
+    """单实例互斥量。返回 "primary"（首次运行）或 "secondary"（已有实例在跑）。"""
+    global _single_mutex_handle
+    if _k32 is None:
+        return "primary"
+    try:
+        ctypes.set_last_error(0)
+        h = _k32.CreateMutexW(None, False, _TRAY_MUTEX_NAME)
+        if not h:
+            return "primary"        # 拿不到互斥量时宁可不拦，避免程序完全打不开
+        if ctypes.get_last_error() == 183:      # ERROR_ALREADY_EXISTS
+            _k32.CloseHandle(h)
+            return "secondary"
+        _single_mutex_handle = h
+        return "primary"
+    except Exception:
+        return "primary"
+
+
+def _create_show_event():
+    """创建唤醒事件（自动复位）。已有实例监听它；第二次启动 SetEvent 即唤醒。"""
+    global _show_event_handle
+    if _k32 is None:
+        return None
+    try:
+        _show_event_handle = _k32.CreateEventW(None, False, False, _TRAY_EVENT_NAME)
+        return _show_event_handle
+    except Exception:
+        return None
+
+
+def _signal_existing_instance():
+    """第二次启动：通知已有实例把主界面显示出来。刚启动可能还没建好事件，重试几秒。"""
+    if _k32 is None:
+        return False
+    try:
+        for _ in range(30):
+            h = _k32.OpenEventW(0x0002, False, _TRAY_EVENT_NAME)    # EVENT_MODIFY_STATE
+            if h:
+                _k32.SetEvent(h)
+                _k32.CloseHandle(h)
+                return True
+            time.sleep(0.1)
+    except Exception:
+        pass
+    return False
+
+
+def _start_show_listener(app, stop_event):
+    """后台线程等待唤醒事件，收到后把「显示主界面」投递到 Tk 主线程消息队列。"""
+    h = _show_event_handle
+    if _k32 is None or not h:
+        return None
+
+    def _run():
+        while not stop_event.is_set():
+            try:
+                r = _k32.WaitForSingleObject(h, 300)
+            except Exception:
+                break
+            if r == 0:      # WAIT_OBJECT_0
+                try:
+                    app._q.put(("tray_show",))
+                except Exception:
+                    pass
+
+    t = threading.Thread(target=_run, name="show-listener", daemon=True)
+    t.start()
+    return t
+
+
+# --------------------------------------------------------------------------- #
 # GUI
 # --------------------------------------------------------------------------- #
 class ModelList(tk.Canvas):
@@ -1903,6 +2360,9 @@ class BenchApp(tk.Tk):
         self.profiles = []            # 保存的多个地址/Key 方案
         self.active_profile = ""      # 当前选中的方案名
         self._prof_dlg = None         # 配置方案弹窗（仅用于测试/定位）
+        self._tray = None             # 系统托盘图标（Windows 下由 init_tray 创建）
+        self._tray_hint_shown = False # 隐藏到托盘的气泡提示只弹一次
+        self._show_listener_stop = threading.Event()
         # GIL 切换间隔调小：压测时几十个网络线程在跑，默认 5ms 间隔会让
         # UI 线程迟迟拿不到 GIL，表现为界面卡住。1ms 能保持界面响应。
         try:
@@ -1934,6 +2394,8 @@ class BenchApp(tk.Tk):
         self.probe_results = {}          # 模型检测结果 {model: {status, latency_ms, ...}}
         self._probe_gen = 0              # 检测轮次代号，丢弃过期结果
         self._probe_checking = False
+        self.auto_interval = 0           # 模型自动检测间隔（分钟，0=关闭）
+        self._auto_job = None            # after() 定时器句柄
 
         self.build_style()
         self.build_ui()
@@ -1944,6 +2406,7 @@ class BenchApp(tk.Tk):
         self.restore_window_state()
         self._track_window_state()   # 窗口尺寸/位置/最大化状态变化时实时记住
         self.after(100, self._drain_queue)
+        self._schedule_auto_probe()  # 配置里设了自动检测间隔则恢复定时
 
     def restore_cached_models(self):
         """从 config.json 恢复上次同步下来的模型与勾选状态（不用重新联网即可开测）"""
@@ -2023,6 +2486,15 @@ class BenchApp(tk.Tk):
             pass
         state["geo"] = geo
 
+        # 重建控件期间先停掉自动检测定时器，重建完成后再按当前间隔恢复
+        job = getattr(self, "_auto_job", None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+            self._auto_job = None
+
         # 拆掉所有子控件
         for w in self.winfo_children():
             try:
@@ -2065,6 +2537,8 @@ class BenchApp(tk.Tk):
                 except Exception:
                     pass
             self.title(self.app_name())
+            self._schedule_auto_probe()
+            self.refresh_tray_text()
         except Exception as e:
             try:
                 self.log("重建界面失败: %s" % e)
@@ -2474,6 +2948,8 @@ class BenchApp(tk.Tk):
                     # 多套地址 / Key 方案（切换用；地址、Key 明文保存在本机配置）
                     "profiles": [dict(p) for p in getattr(self, "profiles", [])],
                     "active_profile": getattr(self, "active_profile", ""),
+                    # 当前生效的自动检测间隔（分钟，0=关闭）
+                    "auto_interval": self._parse_interval(getattr(self, "auto_interval", 0)),
                     "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}
             if self.v_remember.get():
                 k = (self.v_key.get() or "").strip()
@@ -2511,6 +2987,12 @@ class BenchApp(tk.Tk):
         if self.active_profile and not any(p["name"] == self.active_profile
                                             for p in self.profiles):
             self.active_profile = ""
+        # 自动检测间隔：优先顶层 auto_interval；旧配置没有时从当前方案取
+        raw_int = c.get("auto_interval", None)
+        if raw_int is None and self.active_profile:
+            ap = next((p for p in self.profiles if p["name"] == self.active_profile), None)
+            raw_int = (ap or {}).get("interval", 0)
+        self.auto_interval = self._parse_interval(raw_int)
         self.v_key.set(c.get("key", ""))
         self.v_auto_v1.set(c.get("auto_v1", True))
         self.v_remember.set(c.get("remember", True))
@@ -2611,6 +3093,23 @@ class BenchApp(tk.Tk):
             host = ""
         return host or _T("新方案")
 
+    @staticmethod
+    def _parse_interval(value):
+        """把自动检测间隔（分钟）规整成非负整数；空/非法一律当 0（关闭）。"""
+        s = str(value if value is not None else "").strip()
+        if not s:
+            return 0
+        try:
+            n = int(s)
+        except Exception:
+            return 0
+        return max(0, n)
+
+    @staticmethod
+    def _fmt_interval(minutes):
+        n = BenchApp._parse_interval(minutes)
+        return (_T("%d 分钟") % n) if n > 0 else "—"
+
     def _normalize_profiles(self, raw):
         out = []
         if not isinstance(raw, list):
@@ -2624,7 +3123,8 @@ class BenchApp(tk.Tk):
             out.append({"name": name,
                         "base": str(p.get("base") or ""),
                         "key": str(p.get("key") or ""),
-                        "auto_v1": bool(p.get("auto_v1", True))})
+                        "auto_v1": bool(p.get("auto_v1", True)),
+                        "interval": self._parse_interval(p.get("interval", 0))})
         return out
 
     def _center_modal(self, dlg, w=None, h=None):
@@ -2733,6 +3233,8 @@ class BenchApp(tk.Tk):
         v_base = tk.StringVar(value=str(p.get("base") or ""))
         v_key = tk.StringVar(value=str(p.get("key") or ""))
         v_v1 = tk.BooleanVar(value=bool(p.get("auto_v1", True)))
+        _iv = self._parse_interval(p.get("interval", 0))
+        v_int = tk.StringVar(value=(str(_iv) if _iv > 0 else ""))
 
         form = ttk.Frame(body)
         form.pack(fill="x")
@@ -2747,6 +3249,18 @@ class BenchApp(tk.Tk):
         e_key.grid(row=2, column=1, sticky="we", padx=(8, 0), pady=4)
         ttk.Checkbutton(form, text=_T("自动补 /v1"), variable=v_v1).grid(
             row=3, column=1, sticky="w", padx=(8, 0), pady=(4, 0))
+        # 自动检测间隔（分钟）：只能输入数字，留空 = 不开启定时检测
+        ttk.Label(form, text=_T("自动检测(分钟):")).grid(row=4, column=0, sticky="w", pady=4)
+
+        def _only_digits(new):
+            return new == "" or (str(new).isascii() and str(new).isdigit() and len(new) <= 4)
+
+        vcmd = (dlg.register(_only_digits), "%P")
+        e_int = ttk.Entry(form, textvariable=v_int, width=8,
+                          validate="key", validatecommand=vcmd)
+        e_int.grid(row=4, column=1, sticky="w", padx=(8, 0), pady=4)
+        ttk.Label(form, text=_T("留空=不开启；到点自动执行一次模型检测"),
+                  foreground="#666666").grid(row=4, column=1, sticky="w", padx=(90, 0), pady=4)
 
         def toggle():
             e_key.configure(show="" if e_key.cget("show") else "●")
@@ -2771,9 +3285,18 @@ class BenchApp(tk.Tk):
                 except Exception:
                     pass
                 return
+            iv_s = (v_int.get() or "").strip()
+            if iv_s and (not (iv_s.isascii() and iv_s.isdigit()) or int(iv_s) <= 0):
+                _alert(dlg, _T("提示"), _T("自动检测间隔必须是正整数分钟，留空则不开启"))
+                try:
+                    dlg.grab_set()
+                except Exception:
+                    pass
+                return
             result["value"] = {"name": name, "base": base,
                                "key": (v_key.get() or "").strip(),
-                               "auto_v1": bool(v_v1.get())}
+                               "auto_v1": bool(v_v1.get()),
+                               "interval": int(iv_s) if iv_s else 0}
             try:
                 dlg.grab_release()
             except Exception:
@@ -2837,14 +3360,16 @@ class BenchApp(tk.Tk):
 
         box = ttk.Frame(body)
         box.pack(fill="both", expand=True, pady=(10, 10))
-        cols = ("name", "base", "key")
+        cols = ("name", "base", "key", "interval")
         tv = ttk.Treeview(box, columns=cols, show="headings", selectmode="browse", height=7)
         tv.heading("name", text=_T("名称"))
         tv.heading("base", text=_T("模型地址"))
         tv.heading("key", text="API Key")
-        tv.column("name", width=150, stretch=False)
-        tv.column("base", width=320, stretch=True)
-        tv.column("key", width=105, stretch=False)
+        tv.heading("interval", text=_T("自动检测"))
+        tv.column("name", width=120, stretch=False)
+        tv.column("base", width=210, stretch=True)
+        tv.column("key", width=86, stretch=False)
+        tv.column("interval", width=124, stretch=False, anchor="center")
         vsb = ttk.Scrollbar(box, orient="vertical", command=tv.yview)
         tv.configure(yscrollcommand=vsb.set)
         tv.grid(row=0, column=0, sticky="nsew")
@@ -2882,7 +3407,8 @@ class BenchApp(tk.Tk):
             tv.delete(*tv.get_children())
             for p in self.profiles:
                 tv.insert("", "end", iid=p["name"],
-                          values=(p["name"], p["base"], self._mask_key(p["key"])))
+                          values=(p["name"], p["base"], self._mask_key(p["key"]),
+                                  self._fmt_interval(p.get("interval", 0))))
             if select and tv.exists(select):
                 tv.selection_set(select)
                 tv.focus(select)
@@ -2903,7 +3429,8 @@ class BenchApp(tk.Tk):
                 return
             entry = {"name": name, "base": base,
                      "key": (self.v_key.get() or "").strip(),
-                     "auto_v1": bool(self.v_auto_v1.get())}
+                     "auto_v1": bool(self.v_auto_v1.get()),
+                     "interval": self._parse_interval(getattr(self, "auto_interval", 0))}
             oldp = find(name)
             if oldp is not None:
                 if not confirm(_T("方案已存在: %s，是否覆盖？") % name):
@@ -2944,6 +3471,14 @@ class BenchApp(tk.Tk):
             prof.update(newp)
             if self.active_profile == old_name:
                 self.active_profile = prof["name"]
+            # 改的是当前生效方案：立即应用新的自动检测间隔并重新计时
+            if self.active_profile == prof["name"]:
+                self.auto_interval = self._parse_interval(prof.get("interval", 0))
+                self._schedule_auto_probe()
+                if self.auto_interval > 0:
+                    self.log(_T("已开启自动检测: 每 %d 分钟") % self.auto_interval)
+                else:
+                    self.log(_T("自动检测已关闭"))
             self.save_config()
             refresh(select=prof["name"])
 
@@ -2955,9 +3490,12 @@ class BenchApp(tk.Tk):
                 return
             if not confirm(_T("确定删除方案「%s」吗？") % name):
                 return
+            was_active = (self.active_profile == name)
             self.profiles = [p for p in self.profiles if p["name"] != name]
-            if self.active_profile == name:
+            if was_active:
                 self.active_profile = ""
+                self.auto_interval = 0
+                self._schedule_auto_probe()
             self.save_config()
             refresh()
             self.log(_T("已删除方案: %s") % name)
@@ -2993,7 +3531,9 @@ class BenchApp(tk.Tk):
 
         # 默认选中当前方案所在行；列表为空时提示先保存
         refresh()
-        self._center_modal(dlg, w=640)
+        # 英文文案较长时按实际需要的宽度撑开，避免右侧列/按钮被裁掉
+        dlg.update_idletasks()
+        self._center_modal(dlg, w=max(640, dlg.winfo_reqwidth()))
         dlg.deiconify()
         dlg.lift()
         try:
@@ -3022,6 +3562,7 @@ class BenchApp(tk.Tk):
         self.v_key.set(prof.get("key", ""))
         self.v_auto_v1.set(bool(prof.get("auto_v1", True)))
         self.active_profile = name
+        self.auto_interval = self._parse_interval(prof.get("interval", 0))
         # 换网关后旧模型、勾选、检测结果、压测结果全属于上一个地址，全部清空，
         # 等用户重新点「同步模型」
         self._probe_gen = getattr(self, "_probe_gen", 0) + 1
@@ -3046,10 +3587,18 @@ class BenchApp(tk.Tk):
         try:
             self.btn_sync.configure(state="normal")
             self.btn_probe.configure(state="normal")
-            self.lbl_status.configure(text=_T("已切换到方案: %s（请重新同步模型）") % name)
+            self.lbl_status.configure(text=_T("同步模型中..."))
         except Exception:
             pass
-        self.log(_T("已切换到方案: %s，已清空模型列表，请重新同步模型") % name)
+        self._schedule_auto_probe()
+        if self.auto_interval > 0:
+            self.log(_T("已开启自动检测: 每 %d 分钟") % self.auto_interval)
+        self.log(_T("已切换到方案: %s，正在自动同步模型") % name)
+        # 切换方案后自动触发一次同步模型，免去手动再点一次
+        try:
+            self.after(0, self.on_sync)
+        except Exception:
+            pass
         return True
 
     # ---------------- 配置目录 ----------------
@@ -3305,6 +3854,56 @@ class BenchApp(tk.Tk):
 
         threading.Thread(target=work, daemon=True).start()
 
+    # ---------------- 模型自动检测 ----------------
+    def _schedule_auto_probe(self):
+        """按 self.auto_interval（分钟）重新安排下一次自动模型检测；0=关闭。"""
+        job = getattr(self, "_auto_job", None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+            self._auto_job = None
+        self.auto_interval = self._parse_interval(getattr(self, "auto_interval", 0))
+        if self.auto_interval <= 0:
+            return
+        try:
+            self._auto_job = self.after(self.auto_interval * 60 * 1000, self._auto_probe_fire)
+        except Exception:
+            self._auto_job = None
+
+    def _auto_probe_fire(self):
+        """定时到点：条件允许就发起一次模型检测，并安排下一轮。"""
+        self._auto_job = None
+        minutes = self._parse_interval(getattr(self, "auto_interval", 0))
+        if minutes <= 0:
+            return
+        busy = bool(self.running or getattr(self, "_probe_checking", False))
+        if not busy:
+            try:
+                busy = bool(self.btn_sync.instate(["disabled"]))
+            except Exception:
+                pass
+        if busy:
+            try:
+                self.log(_T("自动检测跳过: 正在压测或同步中"))
+            except Exception:
+                pass
+        elif not self.models:
+            try:
+                self.log(_T("自动检测跳过: 暂无可检测的模型"))
+            except Exception:
+                pass
+        else:
+            try:
+                self.log(_T("自动检测: 每 %d 分钟触发一次模型检测") % minutes)
+            except Exception:
+                pass
+            self.on_probe()
+        # on_probe 成功发起时会自行重新排下一轮；被跳过的路径在这里补排
+        if getattr(self, "_auto_job", None) is None:
+            self._schedule_auto_probe()
+
     # ---------------- 模型检测（真实对话探测） ----------------
     def on_probe(self):
         """点击「模型检测」：对当前列表逐个真实调用一次最小对话请求。"""
@@ -3328,9 +3927,9 @@ class BenchApp(tk.Tk):
         self._probe_gen = getattr(self, "_probe_gen", 0) + 1
         gen = self._probe_gen
         self._probe_checking = True
-        self.probe_results = {}
+        # 保留上一轮检测结果与颜色，检测完成后再整体替换刷新，
+        # 避免每次定时检测开始时列表瞬间变回原始色
         try:
-            self.render_models()
             self.btn_probe.configure(state="disabled")
             self.lbl_status.configure(text=_T("模型检测中: %d/%d") % (0, len(models)))
             self.log(_T("开始模型检测: %d 个模型（真实对话探测）") % len(models))
@@ -3350,6 +3949,7 @@ class BenchApp(tk.Tk):
                 self._q.put(("probe_error", {"gen": gen, "error": msg}))
 
         threading.Thread(target=work, daemon=True).start()
+        self._schedule_auto_probe()  # 每检测一次（含手动）都从此刻重新计时
 
     def _handle_probe_msg(self, kind, payload):
         payload = payload if isinstance(payload, dict) else {}
@@ -4286,8 +4886,12 @@ class BenchApp(tk.Tk):
         清空的话手动把内容删光就行。
         """
         win = tk.Toplevel(self)
+        win.withdraw()  # 先隐藏，等控件和尺寸都排好再显示，避免打开瞬间黑屏闪烁
         win.title(_T("编辑提示词库"))
-        self._center_dialog(win, 760, 520)
+        try:
+            win.transient(self)
+        except Exception:
+            pass
         top = ttk.Frame(win)
         top.pack(fill="x", padx=8, pady=(8, 4))
         ttk.Label(top, text=_T("每行一条提示词；开启「随机模式」后每次请求随机抽一条。"
@@ -4326,14 +4930,15 @@ class BenchApp(tk.Tk):
         # 定位容量：必须放在所有控件创建完之后，
         # 否则 reqheight 计的是空弹窗的大小，定下来的尺寸会被内容撑破。
         self._center_dialog(win, 760, 520)
-
-        win.transient(self)
+        win.deiconify()
+        win.lift()
         # 模态：外面不能同时改，避免「到底存没存」说不清
         try:
             win.grab_set()
+            win.focus_force()
         except Exception:
             pass
-        win.focus_set()
+        txt.focus_set()
 
     # ---------------- 导出 ----------------
     def on_save_config(self):
@@ -4539,6 +5144,13 @@ class BenchApp(tk.Tk):
     def _handle_msg(self, msg):
         # 统一格式：(kind, payload, extra, total, run_id)
         kind = msg[0]
+        # 托盘 / 单实例消息（托盘线程或唤醒线程投递，回到主线程再操作界面）
+        if kind == "tray_show":
+            self.show_from_tray()
+            return
+        if kind == "tray_quit":
+            self.quit_from_tray()
+            return
         # 模型检测消息（后台线程 put 进来的进度/结果），不走 run_id 过滤
         if kind in ("probe_progress", "probe_done", "probe_error"):
             self._handle_probe_msg(kind, msg[1] if len(msg) > 1 else None)
@@ -4655,6 +5267,86 @@ class BenchApp(tk.Tk):
         except Exception:
             pass
 
+    # ---------------- 系统托盘 / 单实例 ----------------
+    def init_tray(self):
+        """创建系统托盘图标。非 Windows 或创建失败时返回 False（关闭窗口=直接退出）。"""
+        if self._tray is not None:
+            return self._tray.alive
+        if _TrayIcon is None:
+            return False
+        try:
+            tray = _TrayIcon(
+                tip=_T("model-bench 模型压测"),
+                menu_show=_T("显示主界面"),
+                menu_quit=_T("退出"),
+                # 托盘线程不直接碰 tkinter，只往主线程队列投消息
+                on_show=lambda: self._q.put(("tray_show",)),
+                on_quit=lambda: self._q.put(("tray_quit",)),
+            )
+            if tray.start():
+                self._tray = tray
+                return True
+        except Exception:
+            pass
+        self._tray = None
+        return False
+
+    def refresh_tray_text(self):
+        """语言切换后同步托盘图标提示与右键菜单文案。"""
+        tray = getattr(self, "_tray", None)
+        if tray is None:
+            return
+        try:
+            tray.set_labels(tip=_T("model-bench 模型压测"),
+                            menu_show=_T("显示主界面"),
+                            menu_quit=_T("退出"))
+        except Exception:
+            pass
+
+    def hide_to_tray(self):
+        """点关闭按钮：隐藏主窗口，程序继续在后台运行，不中断正在跑的同步/检测/压测。"""
+        try:
+            self.withdraw()
+        except Exception:
+            pass
+        tray = self._tray
+        if tray is not None and not self._tray_hint_shown:
+            self._tray_hint_shown = True
+            try:
+                tray.notify(_T("model-bench 仍在后台运行"),
+                            _T("右键托盘图标可显示主界面或退出程序。"))
+            except Exception:
+                pass
+
+    def show_from_tray(self):
+        """从托盘恢复主窗口（隐藏和最小化状态都能恢复）。"""
+        try:
+            self.deiconify()
+        except Exception:
+            pass
+        try:
+            self.state("normal")
+        except Exception:
+            pass
+        try:
+            self.lift()
+            self.attributes("-topmost", True)
+            self.attributes("-topmost", False)
+            self.focus_force()
+        except Exception:
+            pass
+
+    def on_close_clicked(self):
+        """标题栏 X / Alt+F4：有托盘时隐藏到托盘，没有托盘才直接退出。"""
+        if self._tray is not None and self._tray.alive:
+            self.hide_to_tray()
+        else:
+            self.on_close()
+
+    def quit_from_tray(self):
+        """托盘菜单「退出」：真正退出（停压测进程、保存配置、销毁窗口）。"""
+        self.on_close()
+
     def on_close(self):
         self.cancel_event.set()
         # 杀掉压测进程，否则关窗口后它还在后台跑
@@ -4682,6 +5374,18 @@ class BenchApp(tk.Tk):
             pass
         self.save_config()
         self.save_window_state()
+        # 真正退出时立刻摘掉托盘图标并停掉唤醒监听线程
+        try:
+            self._show_listener_stop.set()
+        except Exception:
+            pass
+        try:
+            tray = self._tray
+            if tray is not None:
+                tray.stop()
+                self._tray = None
+        except Exception:
+            pass
         self.destroy()
 
 
@@ -5231,9 +5935,25 @@ def main():
         except Exception:
             pass
         return
+    # 单实例：第二次启动不再开第二个窗口，只唤醒已有实例把主界面显示出来
+    if _acquire_single_instance() == "secondary":
+        _signal_existing_instance()
+        return
+    _create_show_event()
     app = BenchApp()
-    app.protocol("WM_DELETE_WINDOW", app.on_close)
+    # 关闭窗口 = 隐藏到托盘（非 Windows / 托盘创建失败时回退为直接退出）
+    app.protocol("WM_DELETE_WINDOW", app.on_close_clicked)
+    app.init_tray()
+    _start_show_listener(app, app._show_listener_stop)
     app.mainloop()
+    # 退出后的兜底清理：摘掉托盘图标、停掉唤醒监听线程
+    try:
+        app._show_listener_stop.set()
+        if app._tray is not None:
+            app._tray.stop()
+            app._tray = None
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

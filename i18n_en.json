@@ -307,5 +307,22 @@
   "已切换到方案: %s（请重新同步模型）": "Switched to profile: %s (please sync models again)",
   "已切换到方案: %s，已清空模型列表，请重新同步模型": "Switched to profile: %s, model list cleared, please sync models again",
   "是": "Yes",
-  "否": "No"
+  "否": "No",
+  "显示主界面": "Show main window",
+  "退出": "Exit",
+  "model-bench 模型压测": "model-bench",
+  "model-bench 仍在后台运行": "model-bench is still running in the background",
+  "右键托盘图标可显示主界面或退出程序。": "Right-click the tray icon to show the window or exit.",
+  "自动检测(分钟):": "Auto check (min):",
+  "留空=不开启；到点自动执行一次模型检测": "Blank = off; runs a model check on schedule",
+  "自动检测间隔必须是正整数分钟，留空则不开启": "Auto check interval must be a positive whole number of minutes; leave blank to disable",
+  "自动检测": "Auto check",
+  "每 %d 分钟": "Every %d min",
+  "%d 分钟": "%d min",
+  "自动检测: 每 %d 分钟触发一次模型检测": "Auto check: running model check every %d min",
+  "自动检测跳过: 正在压测或同步中": "Auto check skipped: stress test or sync in progress",
+  "自动检测跳过: 暂无可检测的模型": "Auto check skipped: no models to check",
+  "已开启自动检测: 每 %d 分钟": "Auto check enabled: every %d min",
+  "自动检测已关闭": "Auto check disabled",
+  "已切换到方案: %s，正在自动同步模型": "Switched to profile: %s, syncing models automatically"
 }
