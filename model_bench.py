@@ -2452,6 +2452,14 @@ class BenchApp(tk.Tk):
         self._stop_file = None           # 子进程的停止标记文件
         self.probe_results = {}          # 模型检测结果 {model: {status, latency_ms, ...}}
         self.probe_history = self._load_probe_history()  # 持久化的检测历史统计
+        # 检测历史弹窗的排序规则（col/rev），持久化到 config.json
+        self.history_sort = {"col": "", "rev": False}
+        try:
+            hs = (self.cfg or {}).get("history_sort")
+            if isinstance(hs, dict):
+                self.history_sort = {"col": str(hs.get("col") or ""), "rev": bool(hs.get("rev"))}
+        except Exception:
+            pass
         self._probe_gen = 0              # 检测轮次代号，丢弃过期结果
         self._probe_checking = False
         self.auto_interval = 0           # 模型自动检测间隔（分钟，0=关闭）
@@ -3023,6 +3031,8 @@ class BenchApp(tk.Tk):
                     "active_profile": getattr(self, "active_profile", ""),
                     # 当前生效的自动检测间隔（分钟，0=关闭）
                     "auto_interval": self._parse_interval(getattr(self, "auto_interval", 0)),
+                    # 检测历史弹窗上次的排序规则
+                    "history_sort": dict(getattr(self, "history_sort", {"col": "", "rev": False})),
                     "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}
             if self.v_remember.get():
                 k = (self.v_key.get() or "").strip()
@@ -4254,6 +4264,17 @@ class BenchApp(tk.Tk):
         box.rowconfigure(0, weight=1)
         box.columnconfigure(0, weight=1)
         hist_sort = {"col": "", "rev": False}
+        saved_sort = getattr(self, "history_sort", None) or {}
+        if saved_sort.get("col") in cols:
+            hist_sort = {"col": saved_sort.get("col"), "rev": bool(saved_sort.get("rev"))}
+        base_heads = {c: tv.heading(c, "text") for c in cols}
+
+        def _paint_heads():
+            for c in cols:
+                arrow = ""
+                if hist_sort["col"] == c:
+                    arrow = " ▼" if hist_sort["rev"] else " ▲"
+                tv.heading(c, text=base_heads[c] + arrow)
 
         def refresh():
             tv.delete(*tv.get_children())
@@ -4312,6 +4333,7 @@ class BenchApp(tk.Tk):
                          % (len(items), total_ok, total_fail, overall))
             else:
                 lbl_sum.configure(text=_T("暂无检测记录"))
+            _paint_heads()
 
         def on_head_sort(col):
             if hist_sort["col"] == col:
@@ -4319,6 +4341,11 @@ class BenchApp(tk.Tk):
             else:
                 hist_sort["col"] = col
                 hist_sort["rev"] = False
+            self.history_sort = {"col": hist_sort["col"], "rev": hist_sort["rev"]}
+            try:
+                self.save_config()
+            except Exception:
+                pass
             refresh()
 
         for c in cols:
