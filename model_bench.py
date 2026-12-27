@@ -560,6 +560,54 @@ def get_proxy():
     return PROXY_URL if PROXY_ENABLED else ""
 
 
+# ---------------- 开机自启动（当前用户注册表 Run 项） ----------------
+_AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_AUTOSTART_NAME = "ModelBench"
+
+
+def _autostart_command():
+    """生成开机自启动要执行的命令行（带引号，兼容空格路径）。"""
+    if getattr(sys, "frozen", False):
+        return '"%s"' % sys.executable
+    exe = sys.executable
+    pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    if os.path.exists(pyw):
+        exe = pyw
+    script = os.path.abspath(__file__) if "__file__" in globals() else os.path.abspath(sys.argv[0])
+    return '"%s" "%s"' % (exe, script)
+
+
+def get_autostart():
+    """读取当前用户的开机自启动状态，返回 (是否已启用, 注册的命令)。"""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _AUTOSTART_KEY, 0, winreg.KEY_READ) as k:
+            value, _ = winreg.QueryValueEx(k, _AUTOSTART_NAME)
+            return True, str(value)
+    except Exception:
+        return False, ""
+
+
+def set_autostart(enable):
+    """写入或移除当前用户的开机自启动项，返回 (是否成功, 错误信息)。"""
+    try:
+        import winreg
+        if enable:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _AUTOSTART_KEY, 0,
+                                winreg.KEY_SET_VALUE) as k:
+                winreg.SetValueEx(k, _AUTOSTART_NAME, 0, winreg.REG_SZ, _autostart_command())
+        else:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _AUTOSTART_KEY, 0,
+                                    winreg.KEY_SET_VALUE) as k:
+                    winreg.DeleteValue(k, _AUTOSTART_NAME)
+            except FileNotFoundError:
+                pass
+        return True, ""
+    except Exception as e:
+        return False, str(e)
+
+
 def _proxy_opener():
     """返回一个走代理的 urllib opener（未启用代理时返回 None）。"""
     if not (PROXY_ENABLED and PROXY_URL):
@@ -2420,6 +2468,9 @@ class BenchApp(tk.Tk):
         self._prof_dlg = None         # 配置方案弹窗（仅用于测试/定位）
         self._tray = None             # 系统托盘图标（Windows 下由 init_tray 创建）
         self._tray_hint_shown = False # 隐藏到托盘的气泡提示只弹一次
+        self.close_to_tray = True     # 系统设置：关闭窗口时最小化到托盘
+        self.autostart = False        # 系统设置：开机自启动（注册表为准，此处仅缓存）
+        self._sys_dlg = None          # 系统设置弹窗
         self._show_listener_stop = threading.Event()
         # GIL 切换间隔调小：压测时几十个网络线程在跑，默认 5ms 间隔会让
         # UI 线程迟迟拿不到 GIL，表现为界面卡住。1ms 能保持界面响应。
@@ -2460,10 +2511,21 @@ class BenchApp(tk.Tk):
                 self.history_sort = {"col": str(hs.get("col") or ""), "rev": bool(hs.get("rev"))}
         except Exception:
             pass
+        # 检测历史弹窗上次拖动后的宽高（持久化，下次按这个尺寸居中打开）
+        self.history_size = None
+        try:
+            hs = (self.cfg or {}).get("history_size")
+            if isinstance(hs, (list, tuple)) and len(hs) == 2:
+                hw, hh = int(hs[0]), int(hs[1])
+                if hw >= 680 and hh >= 380:
+                    self.history_size = [hw, hh]
+        except Exception:
+            pass
         self._probe_gen = 0              # 检测轮次代号，丢弃过期结果
         self._probe_checking = False
         self.auto_interval = 0           # 模型自动检测间隔（分钟，0=关闭）
         self._auto_job = None            # after() 定时器句柄
+        self._auto_probe_after_sync = False  # 自动检测等本轮同步完成后接着检测
 
         self.build_style()
         self.build_ui()
@@ -2522,9 +2584,17 @@ class BenchApp(tk.Tk):
                 self.on_stop()
         except Exception:
             pass
+        # 用 wm 的 geometry() 原文保存窗口位置：它对应窗口外框坐标，
+        # 和恢复时 geometry() 的口径一致。之前用 winfo_rootx/rooty（客户区
+        # 左上角）拼几何串，每次重建都会把标题栏高度再加一次，表现为
+        # 切换语言后窗口一点点往下跳。
+        geo_state = "normal"
         try:
-            geo = "%dx%d+%d+%d" % (self.winfo_width(), self.winfo_height(),
-                                   self.winfo_rootx(), self.winfo_rooty())
+            geo_state = self.state()
+        except Exception:
+            pass
+        try:
+            geo = self.geometry() if "zoomed" not in geo_state else ""
         except Exception:
             geo = ""
         # 记下需要保留的状态
@@ -2602,6 +2672,11 @@ class BenchApp(tk.Tk):
             if geo:
                 try:
                     self.geometry(geo)
+                except Exception:
+                    pass
+            if "zoomed" in geo_state:
+                try:
+                    self.state("zoomed")
                 except Exception:
                     pass
             self.title(self.app_name())
@@ -2717,20 +2792,12 @@ class BenchApp(tk.Tk):
             row1, text=_T("检测历史"), width=_btn_w(_T("检测历史"), 9),
             command=self.on_probe_history)
         self.btn_probe_hist.pack(side="left", padx=(6, 0))
-        # 代理配置按钮：紧跟在「模型检测」右边
-        self.btn_proxy = ttk.Button(row1, text=_T("代理配置"), width=_btn_w(_T("代理配置"), 9), command=self.on_proxy_config)
-        self.btn_proxy.pack(side="left", padx=(6, 0))
-        # 配置目录按钮：打开资源管理器并定位 config.json
-        self.btn_open_cfg = ttk.Button(row1, text=_T("配置目录"), width=_btn_w(_T("配置目录"), 9),
-                                       command=self.on_open_config_dir)
-        self.btn_open_cfg.pack(side="left", padx=(6, 0))
-        # 语言切换：放在代理按钮右边，随时可改
-        ttk.Label(row1, text=_T("语言:")).pack(side="left", padx=(14, 3))
+        # 代理设置已并入「系统设置」弹窗
+        self.btn_settings = ttk.Button(row1, text=_T("系统设置"), width=_btn_w(_T("系统设置"), 9),
+                                       command=self.on_system_settings)
+        self.btn_settings.pack(side="left", padx=(6, 0))
+        # 语言切换已并入「系统设置」弹窗；仍保留 v_lang 供 on_change_lang 使用
         self.v_lang = tk.StringVar(value=get_lang())
-        self.cb_lang = ttk.Combobox(row1, textvariable=self.v_lang, width=8,
-                                    state="readonly", values=["中文", "English"])
-        self.cb_lang.pack(side="left")
-        self.cb_lang.bind("<<ComboboxSelected>>", lambda e: self.on_change_lang())
 
         # ===== 底部测试设置 =====
         # 注意：必须先用 side="bottom" 占住底部，再 pack 上面 expand=True 的主区。
@@ -3033,6 +3100,11 @@ class BenchApp(tk.Tk):
                     "auto_interval": self._parse_interval(getattr(self, "auto_interval", 0)),
                     # 检测历史弹窗上次的排序规则
                     "history_sort": dict(getattr(self, "history_sort", {"col": "", "rev": False})),
+                    # 检测历史弹窗上次的宽高
+                    "history_size": list(self.history_size) if getattr(self, "history_size", None) else [],
+                    # 系统设置
+                    "close_to_tray": bool(getattr(self, "close_to_tray", True)),
+                    "autostart": bool(getattr(self, "autostart", False)),
                     "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}
             if self.v_remember.get():
                 k = (self.v_key.get() or "").strip()
@@ -3076,6 +3148,17 @@ class BenchApp(tk.Tk):
             ap = next((p for p in self.profiles if p["name"] == self.active_profile), None)
             raw_int = (ap or {}).get("interval", 0)
         self.auto_interval = self._parse_interval(raw_int)
+        # 系统设置：关闭窗口行为 / 开机自启动
+        self.close_to_tray = bool(c.get("close_to_tray", True))
+        try:
+            self.autostart = bool(c.get("autostart", False))
+            if not self.autostart:
+                # 旧配置没写过该字段时，以注册表实际状态为准
+                is_auto, _cmd = get_autostart()
+                if is_auto:
+                    self.autostart = True
+        except Exception:
+            pass
         self.v_key.set(c.get("key", ""))
         self.v_auto_v1.set(c.get("auto_v1", True))
         self.v_remember.set(c.get("remember", True))
@@ -3712,69 +3795,81 @@ class BenchApp(tk.Tk):
         except Exception as e:
             _alert(self, _T("打开失败"), _T("无法打开配置目录: %s") % e)
 
-    # ---------------- 代理配置 ----------------
-    def on_proxy_config(self):
-        """打开代理配置弹窗。
-
-        填 http://172.31.0.1:8080 这样的地址，所有请求（同步模型 + 压测）
-        都会走这个代理，方便抓包排查。留空则关闭代理。
-        """
+    # ---------------- 系统设置 ----------------
+    def on_system_settings(self):
+        """打开「系统设置」弹窗：配置目录、代理、窗口行为、开机自启动。"""
+        old = getattr(self, "_sys_dlg", None)
+        if old is not None:
+            try:
+                if old.winfo_exists():
+                    old.lift()
+                    old.focus_force()
+                    return
+            except Exception:
+                pass
         win = tk.Toplevel(self)
         win.withdraw()
-        win.title(_T("代理配置"))
+        win.title(_T("系统设置"))
         win.resizable(False, False)
-        win.transient(self)
-        # 弹窗容量在所有控件创建完之后再定（见末尾的 _center_dialog 调用）
+        try:
+            win.transient(self)
+        except Exception:
+            pass
+        self._sys_dlg = win
 
-        ttk.Label(win, text=_T("代理地址（留空 = 不走代理）")).pack(anchor="w", padx=14, pady=(14, 2))
-        ttk.Label(win, text=_T("要停用代理，把下面这栏清空后点「保存并启用」即可。"),
-                  foreground="#666", font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=14)
-        e = ttk.Entry(win, font=("Consolas", 10))
-        e.pack(fill="x", padx=14)
-        e.insert(0, get_proxy())
+        body = ttk.Frame(win, padding=(16, 14, 16, 12))
+        body.pack(fill="both", expand=True)
+        hint_font = ("Microsoft YaHei UI", 9)
 
-        ttk.Label(win, text=_T("格式：http://IP:端口   或   https://IP:端口   或   socks5://IP:端口"),
-                  foreground="#666", font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=14, pady=(6, 2))
+        # --- 配置目录 ---
+        sec_dir = ttk.LabelFrame(body, text=_T("配置目录"))
+        sec_dir.pack(fill="x")
+        ttk.Label(sec_dir, text=_T("地址、Key、配置方案与检测历史都保存在这个目录：")).pack(
+            anchor="w", padx=10, pady=(8, 4))
+        row_dir = ttk.Frame(sec_dir)
+        row_dir.pack(fill="x", padx=10)
+        e_dir = ttk.Entry(row_dir, font=("Consolas", 9))
+        try:
+            e_dir.insert(0, CONFIG_DIR)
+        except Exception:
+            pass
+        e_dir.configure(state="readonly")
+        e_dir.pack(side="left", fill="x", expand=True, ipady=2)
+        ttk.Button(row_dir, text=_T("打开目录"), width=_btn_w(_T("打开目录"), 8),
+                   command=self.on_open_config_dir).pack(side="left", padx=(8, 0))
+        ttk.Label(sec_dir, text=_T("点击「打开目录」会在资源管理器中定位并选中 config.json。"),
+                  foreground="#666", font=hint_font).pack(anchor="w", padx=10, pady=(4, 8))
 
-        # 忽略 SSL 证书错误（抓包代理/自签证书时需要）
-        self.v_ignore_ssl = tk.BooleanVar(value=IGNORE_SSL)
-        ttk.Checkbutton(win, text=_T("忽略 SSL 证书错误（抓包代理用）"),
-                        variable=self.v_ignore_ssl).pack(anchor="w", padx=14, pady=(4, 0))
-
-        # 状态提示
-        self.lbl_proxy_state = ttk.Label(win, text="", foreground="#1a7f37")
-        self.lbl_proxy_state.pack(anchor="w", padx=14, pady=(6, 0))
-
-        btns = ttk.Frame(win)
-        btns.pack(fill="x", padx=14, pady=14)
-
-        def apply_proxy():
-            url = e.get().strip()
-            if url and "://" not in url:
-                url = "http://" + url
-            ignore = bool(self.v_ignore_ssl.get())
-            set_proxy(url, ignore_ssl=ignore)
-            if url:
-                extra = _T(" (已忽略 SSL 证书错误)") if ignore else ""
-                self.lbl_proxy_state.configure(
-                    text=_T("已启用代理: %s%s") % (url, extra), foreground="#1a7f37")
-                self.log(_T("代理已启用: %s%s") % (url, extra))
-            else:
-                self.lbl_proxy_state.configure(
-                    text=_T("已关闭代理（直接走网络）"), foreground="#666")
-                self.log(_T("代理已关闭"))
-            self.save_config()
-            self._update_proxy_button()
+        # --- 代理（抓包 / 网络排查） ---
+        sec_prx = ttk.LabelFrame(body, text=_T("代理（抓包 / 网络排查）"))
+        sec_prx.pack(fill="x", pady=(12, 0))
+        ttk.Label(sec_prx, text=_T("代理地址（留空 = 不走代理）")).pack(
+            anchor="w", padx=10, pady=(8, 4))
+        row_prx = ttk.Frame(sec_prx)
+        row_prx.pack(fill="x", padx=10)
+        e_proxy = ttk.Entry(row_prx, font=("Consolas", 10))
+        e_proxy.pack(side="left", fill="x", expand=True, ipady=2)
+        try:
+            e_proxy.insert(0, get_proxy())
+        except Exception:
+            pass
+        v_ignore_ssl = tk.BooleanVar(value=IGNORE_SSL)
+        ttk.Checkbutton(sec_prx, text=_T("忽略 SSL 证书错误（抓包代理用）"),
+                        variable=v_ignore_ssl).pack(anchor="w", padx=10, pady=(6, 0))
+        row_pt = ttk.Frame(sec_prx)
+        row_pt.pack(fill="x", padx=10, pady=(6, 0))
+        lbl_proxy_state = ttk.Label(row_pt, text="", foreground="#666")
+        lbl_proxy_state.pack(side="left")
 
         def test_proxy():
-            url = e.get().strip()
+            url = e_proxy.get().strip()
             if not url:
-                self.lbl_proxy_state.configure(text=_T("请先填写代理地址"), foreground="#c0392b")
+                lbl_proxy_state.configure(text=_T("请先填写代理地址"), foreground="#c0392b")
                 return
             if "://" not in url:
                 url = "http://" + url
-            set_proxy(url, ignore_ssl=bool(self.v_ignore_ssl.get()))
-            self.lbl_proxy_state.configure(text=_T("正在测试代理..."), foreground="#666")
+            set_proxy(url, ignore_ssl=bool(v_ignore_ssl.get()))
+            lbl_proxy_state.configure(text=_T("正在测试代理..."), foreground="#666")
             win.update_idletasks()
 
             def work():
@@ -3788,22 +3883,125 @@ class BenchApp(tk.Tk):
                     msg = _T("代理测试失败: %s") % str(ex)[:160]
                     color = "#c0392b"
                 try:
-                    win.after(0, lambda: self.lbl_proxy_state.configure(text=msg, foreground=color))
+                    win.after(0, lambda: (win.winfo_exists() and
+                                          lbl_proxy_state.configure(text=msg, foreground=color)))
                 except Exception:
                     pass
 
             threading.Thread(target=work, daemon=True).start()
 
-        ttk.Button(btns, text=_T("保存并启用"), command=apply_proxy).pack(side="left", padx=2)
-        ttk.Button(btns, text=_T("测试连通性"), command=test_proxy).pack(side="left", padx=2)
-        # 不放「关闭」「关闭代理」按钮：
-        # 关窗用右上角 X；要停用代理，把上面的输入框清空再点「保存并启用」即可。
+        ttk.Button(row_pt, text=_T("测试连通性"), width=_btn_w(_T("测试连通性"), 9),
+                   command=test_proxy).pack(side="right")
+        ttk.Label(sec_prx, text=_T("格式：http://IP:端口 或 https://IP:端口 或 socks5://IP:端口；把地址清空后保存即停用。"),
+                  foreground="#666", font=hint_font, wraplength=520,
+                  justify="left").pack(anchor="w", padx=10, pady=(4, 8))
 
-        e.focus_set()
+        # --- 窗口与启动 ---
+        sec_sys = ttk.LabelFrame(body, text=_T("窗口与启动"))
+        sec_sys.pack(fill="x", pady=(12, 0))
+        v_close_tray = tk.BooleanVar(value=bool(getattr(self, "close_to_tray", True)))
+        ttk.Checkbutton(sec_sys, text=_T("关闭窗口时最小化到系统托盘"),
+                        variable=v_close_tray).pack(anchor="w", padx=10, pady=(8, 0))
+        ttk.Label(sec_sys, text=_T("关闭窗口后程序在后台继续运行，右键托盘图标可退出。"),
+                  foreground="#666", font=hint_font).pack(anchor="w", padx=10, pady=(0, 8))
+        try:
+            is_auto, _cmd = get_autostart()
+        except Exception:
+            is_auto = bool(getattr(self, "autostart", False))
+        v_auto = tk.BooleanVar(value=is_auto)
+        ttk.Checkbutton(sec_sys, text=_T("登录 Windows 后自动启动 model-bench"),
+                        variable=v_auto).pack(anchor="w", padx=10, pady=(0, 0))
+        ttk.Label(sec_sys, text=_T("仅为当前用户添加启动项，取消勾选即移除。"),
+                  foreground="#666", font=hint_font).pack(anchor="w", padx=10, pady=(0, 8))
 
-        # 定位容量：放在所有控件创建完之后，
-        # 否则 reqheight 计的是空弹窗的大小，底部按钮行会被压成薄条。
-        self._center_dialog(win, 520, 300)
+        # --- 界面语言 ---
+        sec_lang = ttk.LabelFrame(body, text=_T("界面语言"))
+        sec_lang.pack(fill="x", pady=(12, 0))
+        row_lang = ttk.Frame(sec_lang)
+        row_lang.pack(fill="x", padx=10, pady=(8, 4))
+        ttk.Label(row_lang, text=_T("语言:")).pack(side="left")
+        v_lang_dlg = tk.StringVar(value="English" if get_lang() == "en" else "中文")
+        cb_lang_dlg = ttk.Combobox(row_lang, textvariable=v_lang_dlg, width=10,
+                                   state="readonly", values=["中文", "English"])
+        cb_lang_dlg.pack(side="left", padx=(6, 0))
+        ttk.Label(sec_lang, text=_T("保存后立即生效，并重建主界面。"),
+                  foreground="#666", font=hint_font).pack(anchor="w", padx=10, pady=(0, 8))
+
+        btns = ttk.Frame(body)
+        btns.pack(fill="x", pady=(14, 0))
+        lbl_msg = ttk.Label(btns, text="", foreground="#c0392b")
+        lbl_msg.pack(side="left")
+
+        def close():
+            try:
+                win.grab_release()
+            except Exception:
+                pass
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            self._sys_dlg = None
+
+        def save():
+            self.close_to_tray = bool(v_close_tray.get())
+            # 代理设置：空地址 = 停用
+            p_url = e_proxy.get().strip()
+            if p_url and "://" not in p_url:
+                p_url = "http://" + p_url
+            p_ignore = bool(v_ignore_ssl.get())
+            set_proxy(p_url, ignore_ssl=p_ignore)
+            want_auto = bool(v_auto.get())
+            ok, err = set_autostart(want_auto)
+            if not ok:
+                lbl_msg.configure(text=_T("开机自启动设置失败"))
+                try:
+                    self.log(_T("修改开机自启动失败: %s") % err)
+                except Exception:
+                    pass
+                _alert(win, _T("设置失败"), _T("无法修改开机启动项: %s") % err)
+                try:
+                    win.grab_set()
+                    win.lift()
+                except Exception:
+                    pass
+                return
+            self.autostart = want_auto
+            self.save_config()
+            try:
+                self.log(_T("系统设置已保存（关闭窗口%s，开机自启动%s）")
+                         % (_T("最小化到托盘") if self.close_to_tray else _T("直接退出"),
+                            _T("已开启") if want_auto else _T("已关闭")))
+            except Exception:
+                pass
+            try:
+                if p_url:
+                    extra = _T(" (已忽略 SSL 证书错误)") if p_ignore else ""
+                    self.log(_T("代理已启用: %s%s") % (p_url, extra))
+                else:
+                    self.log(_T("已关闭代理（直接走网络）"))
+            except Exception:
+                pass
+            self._update_proxy_button()
+            want_lang = "en" if v_lang_dlg.get() == "English" else "zh"
+            lang_changed = want_lang != get_lang()
+            close()
+            if lang_changed:
+                try:
+                    self.v_lang.set("English" if want_lang == "en" else "中文")
+                    self.on_change_lang()
+                except Exception:
+                    pass
+
+        ttk.Button(btns, text=_T("保存"), width=_btn_w(_T("保存"), 6),
+                   command=save).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text=_T("取消"), width=_btn_w(_T("取消"), 6),
+                   command=close).pack(side="right")
+
+        win.protocol("WM_DELETE_WINDOW", close)
+        win.bind("<Escape>", lambda e: close())
+        win.update_idletasks()
+        self._center_dialog(win, max(560, win.winfo_reqwidth()), max(360, win.winfo_reqheight()))
         win.deiconify()
         win.lift()
         try:
@@ -3811,7 +4009,11 @@ class BenchApp(tk.Tk):
             win.focus_force()
         except Exception:
             pass
-        e.focus_set()
+
+    # ---------------- 代理配置 ----------------
+    def on_proxy_config(self):
+        """兼容旧入口：代理设置已并入「系统设置」弹窗。"""
+        self.on_system_settings()
 
     def _center_dialog(self, win, width, height):
         """把弹窗相对主窗口居中显示。
@@ -3851,17 +4053,14 @@ class BenchApp(tk.Tk):
                 pass
 
     def _update_proxy_button(self):
-        """代理按钮文字保持不变（无论有没有配代理都是「代理配置」）。
-
-        有代理时只改颜色提示，不改文字，避免按钮宽度跳动。
-        """
+        """兼容旧调用：代理按钮已移除，代理状态显示在「系统设置」弹窗里。"""
+        btn = getattr(self, "btn_proxy", None)
+        if btn is None:
+            return
         try:
             p = get_proxy()
-            self.btn_proxy.configure(text=_T("代理配置"))
-            if p:
-                self.btn_proxy.configure(style="ProxyOn.TButton")
-            else:
-                self.btn_proxy.configure(style="TButton")
+            btn.configure(text=_T("代理配置"))
+            btn.configure(style=("ProxyOn.TButton" if p else "TButton"))
         except Exception:
             pass
 
@@ -3971,7 +4170,7 @@ class BenchApp(tk.Tk):
             self._auto_job = None
 
     def _auto_probe_fire(self):
-        """定时到点：条件允许就发起一次模型检测，并安排下一轮。"""
+        """定时到点：先同步最新模型列表，同步成功后再发起检测，并安排下一轮。"""
         self._auto_job = None
         minutes = self._parse_interval(getattr(self, "auto_interval", 0))
         if minutes <= 0:
@@ -3987,19 +4186,36 @@ class BenchApp(tk.Tk):
                 self.log(_T("自动检测跳过: 正在压测或同步中"))
             except Exception:
                 pass
-        elif not self.models:
+            self._schedule_auto_probe()
+            return
+        try:
+            self.base_url()
+        except Exception as e:
             try:
-                self.log(_T("自动检测跳过: 暂无可检测的模型"))
+                self.log(_T("自动检测跳过: %s") % e)
             except Exception:
                 pass
-        else:
-            try:
-                self.log(_T("自动检测: 每 %d 分钟触发一次模型检测") % minutes)
-            except Exception:
-                pass
-            self.on_probe()
-        # on_probe 成功发起时会自行重新排下一轮；被跳过的路径在这里补排
-        if getattr(self, "_auto_job", None) is None:
+            self._schedule_auto_probe()
+            return
+        try:
+            self.log(_T("自动检测: 每 %d 分钟同步最新模型并检测") % minutes)
+        except Exception:
+            pass
+        # 标记「本轮自动检测在等同步完成」：同步成功后接着检测最新模型
+        self._auto_probe_after_sync = True
+        try:
+            self.on_sync()
+        except Exception:
+            self._auto_probe_after_sync = False
+            self._schedule_auto_probe()
+            return
+        # 如果 on_sync 因某种原因没有真正启动（按钮未禁用），清标记并补排下一轮
+        try:
+            started = bool(self.btn_sync.instate(["disabled"]))
+        except Exception:
+            started = True
+        if not started:
+            self._auto_probe_after_sync = False
             self._schedule_auto_probe()
 
     # ---------------- 模型检测（真实对话探测） ----------------
@@ -4268,6 +4484,7 @@ class BenchApp(tk.Tk):
         if saved_sort.get("col") in cols:
             hist_sort = {"col": saved_sort.get("col"), "rev": bool(saved_sort.get("rev"))}
         base_heads = {c: tv.heading(c, "text") for c in cols}
+        resize_job = {"id": None}
 
         def _paint_heads():
             for c in cols:
@@ -4352,6 +4569,20 @@ class BenchApp(tk.Tk):
             tv.heading(c, command=lambda cc=c: on_head_sort(cc))
 
         def close():
+            if resize_job["id"] is not None:
+                try:
+                    self.after_cancel(resize_job["id"])
+                except Exception:
+                    pass
+                resize_job["id"] = None
+            try:
+                if win.winfo_exists() and win.state() == "normal":
+                    ww, hh = win.winfo_width(), win.winfo_height()
+                    if ww >= 300 and hh >= 200:
+                        self.history_size = [ww, hh]
+                        self._save_dialog_size("history_size", ww, hh)
+            except Exception:
+                pass
             try:
                 win.grab_release()
             except Exception:
@@ -4392,7 +4623,18 @@ class BenchApp(tk.Tk):
         win.bind("<Escape>", lambda e: close())
         refresh()
         win.update_idletasks()
-        self._center_dialog(win, max(860, win.winfo_reqwidth()), max(520, win.winfo_reqheight()))
+        req_w = max(860, win.winfo_reqwidth())
+        req_h = max(520, win.winfo_reqheight())
+        saved_sz = getattr(self, "history_size", None)
+        if saved_sz:
+            sw_max = max(400, win.winfo_screenwidth() - 40)
+            sh_max = max(300, win.winfo_screenheight() - 80)
+            target_w = max(680, min(int(saved_sz[0]), sw_max))
+            target_h = max(380, min(int(saved_sz[1]), sh_max))
+        else:
+            target_w, target_h = req_w, req_h
+        win.minsize(680, 380)
+        self._center_dialog(win, target_w, target_h)
         win.deiconify()
         win.lift()
         try:
@@ -4400,6 +4642,37 @@ class BenchApp(tk.Tk):
             win.focus_force()
         except Exception:
             pass
+
+        def _on_resize(e=None):
+            if e is not None and e.widget is not win:
+                return
+            try:
+                if win.state() != "normal":
+                    return
+                ww, hh = win.winfo_width(), win.winfo_height()
+            except Exception:
+                return
+            if ww < 300 or hh < 200:
+                return
+            if resize_job["id"] is not None:
+                try:
+                    self.after_cancel(resize_job["id"])
+                except Exception:
+                    pass
+
+            def _flush(ww=ww, hh=hh):
+                resize_job["id"] = None
+                try:
+                    if not win.winfo_exists():
+                        return
+                except Exception:
+                    return
+                self.history_size = [ww, hh]
+                self._save_dialog_size("history_size", ww, hh)
+
+            resize_job["id"] = self.after(600, _flush)
+
+        win.bind("<Configure>", _on_resize, add="+")
 
     # ---------------- 模型列表交互 ----------------
     def on_toggle_model(self, mid):
@@ -5198,6 +5471,26 @@ class BenchApp(tk.Tk):
         except Exception:
             pass
 
+    def _save_dialog_size(self, key, w, h):
+        """轻量写入某个弹窗的宽高到 config.json（只改这一个 key，不动其它配置）。"""
+        try:
+            w, h = int(w), int(h)
+            if w < 200 or h < 150:
+                return
+            cfg = {}
+            try:
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    cfg = json.load(f)
+            except Exception:
+                cfg = {}
+            cfg[key] = [w, h]
+            tmp = CONFIG_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, CONFIG_FILE)
+        except Exception:
+            pass
+
     def save_window_state(self):
         """保存窗口状态（供下次启动恢复）"""
         try:
@@ -5591,21 +5884,31 @@ class BenchApp(tk.Tk):
                 pass
             return
         if kind == "models":
+            want_probe = bool(getattr(self, "_auto_probe_after_sync", False))
+            self._auto_probe_after_sync = False
             if payload is None:
                 self.lbl_status.configure(text=_T("同步失败"))
                 self.btn_sync.configure(state="normal")
                 # 错误文案已经分类过了（服务端说错 vs 压根没连上），
                 # 这里原样显示，不再包一层没信息量的提示
                 _alert(self, _T("同步失败"), str(extra))
+                if want_probe:
+                    try:
+                        self.log(_T("自动检测跳过: 同步模型失败"))
+                    except Exception:
+                        pass
+                    self._schedule_auto_probe()
             else:
                 # 同步结果覆盖旧的模型列表；保留仍然存在的勾选项
                 old_checked = set(self.checked)
                 self.models = payload
                 self.checked = old_checked & set(self.models)
-                # 新列表作废旧检测结果；进行中的检测也作废（迟到结果按代号丢弃）
-                self._probe_gen = getattr(self, "_probe_gen", 0) + 1
                 self._probe_checking = False
-                self.probe_results = {}
+                if not want_probe:
+                    # 新列表作废旧检测结果；进行中的检测也作废（迟到结果按代号丢弃）
+                    self._probe_gen = getattr(self, "_probe_gen", 0) + 1
+                    self.probe_results = {}
+                # 自动检测流程里保留上一轮颜色，等紧随其后的检测完成再整体刷新
                 self.render_models()
                 # 立即落盘，下次打开可直接开测
                 self.save_config()
@@ -5619,6 +5922,12 @@ class BenchApp(tk.Tk):
                     except Exception:
                         pass
                 self.log(_T("同步到 %d 个模型（已保存到 %s）") % (len(payload), CONFIG_FILE))
+                if want_probe:
+                    try:
+                        self.log(_T("自动检测: 已同步最新模型，开始检测"))
+                    except Exception:
+                        pass
+                    self.on_probe()
         elif kind == "rec":
             # 正常路径在 _drain_queue 里已批量处理，这里只是兜底
             rec = payload
@@ -5747,8 +6056,8 @@ class BenchApp(tk.Tk):
             pass
 
     def on_close_clicked(self):
-        """标题栏 X / Alt+F4：有托盘时隐藏到托盘，没有托盘才直接退出。"""
-        if self._tray is not None and self._tray.alive:
+        """标题栏 X / Alt+F4：开启了「最小化到托盘」且有托盘时隐藏，否则直接退出。"""
+        if getattr(self, "close_to_tray", True) and self._tray is not None and self._tray.alive:
             self.hide_to_tray()
         else:
             self.on_close()
