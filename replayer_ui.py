@@ -758,8 +758,8 @@ class ReplayerPanel(ttk.Frame):
 
     def _show_response(self, text):
         win = tk.Toplevel(self)
+        win.withdraw()
         win.title(_tr("原始响应"))
-        win.geometry("900x560")
         try:
             win.transient(self.winfo_toplevel())
         except Exception:
@@ -774,15 +774,21 @@ class ReplayerPanel(ttk.Frame):
         win.rowconfigure(0, weight=1)
         win.columnconfigure(0, weight=1)
         txt.insert("1.0", text or "")
-        # 居中
+        # 居中（相对主窗口上下左右居中，并限制在屏幕内）
         try:
             win.update_idletasks()
             w, h = 900, 560
-            x = self.winfo_rootx() + (self.winfo_width() - w) // 2
-            y = self.winfo_rooty() + (self.winfo_height() - h) // 2
+            top = self.winfo_toplevel()
+            x = top.winfo_rootx() + (top.winfo_width() - w) // 2
+            y = top.winfo_rooty() + (top.winfo_height() - h) // 2
+            sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+            x = max(0, min(x, sw - w))
+            y = max(0, min(y, sh - h))
             win.geometry("%dx%d+%d+%d" % (w, h, x, y))
         except Exception:
             pass
+        win.deiconify()
+        win.lift()
 
     # ------------------------------------------------------------------ #
     #  消息处理（由主窗口 _handle_msg 转发）

@@ -324,5 +324,19 @@
   "自动检测跳过: 暂无可检测的模型": "Auto check skipped: no models to check",
   "已开启自动检测: 每 %d 分钟": "Auto check enabled: every %d min",
   "自动检测已关闭": "Auto check disabled",
-  "已切换到方案: %s，正在自动同步模型": "Switched to profile: %s, syncing models automatically"
+  "已切换到方案: %s，正在自动同步模型": "Switched to profile: %s, syncing models automatically",
+  "检测历史": "Probe History",
+  "清空数据": "Clear Data",
+  "最近成功": "Last OK",
+  "最近失败": "Last Failed",
+  "最快响应": "Fastest",
+  "最慢响应": "Slowest",
+  "暂无检测记录": "No probe history yet",
+  "共 %d 个模型，累计成功 %d 次，失败 %d 次": "%d models, total OK: %d, failed: %d",
+  "确认清空": "Confirm Clear",
+  "确定清空全部检测历史数据吗？此操作不可恢复。": "Clear all probe history? This cannot be undone.",
+  "确定清空": "Clear",
+  "已清空检测历史": "Probe history cleared",
+  "保存检测历史失败: %s": "Failed to save probe history: %s",
+  "共 %d 个模型，累计成功 %d 次，失败 %d 次，总成功率 %s": "%d models, total OK: %d, failed: %d, success rate: %s"
 }

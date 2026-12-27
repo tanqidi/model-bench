@@ -258,12 +258,18 @@ def _dialog(parent, title, message, buttons, default=None, escape=None):
             rx, ry = root.winfo_rootx(), root.winfo_rooty()
             rw, rh = root.winfo_width(), root.winfo_height()
             x = rx + max(0, (rw - w) // 2)
-            y = ry + max(0, (rh - h) // 3)
+            y = ry + max(0, (rh - h) // 2)
         else:
             x = max(0, (dlg.winfo_screenwidth() - w) // 2)
-            y = max(0, (dlg.winfo_screenheight() - h) // 3)
+            y = max(0, (dlg.winfo_screenheight() - h) // 2)
     except Exception:
         x = y = 80
+    try:
+        sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
+        x = max(0, min(x, sw - w))
+        y = max(0, min(y, sh - h))
+    except Exception:
+        pass
     dlg.geometry("%dx%d+%d+%d" % (w, h, x, y))
     dlg.deiconify()
     dlg.lift()
@@ -2214,6 +2220,7 @@ class ModelList(tk.Canvas):
         self._rows = []      # [{model, kind, checked, status}] status: "" / "ok" / "bad"
         self._offset = 0     # 纵向滚动偏移（像素）
         self._sel = None     # 单击选中的模型（仅高亮）
+        self._vsb = None     # 关联的纵向滚动条
         self._font = tkfont.Font(root=self, family="Microsoft YaHei UI", size=9)
         self._font_b = tkfont.Font(root=self, family="Microsoft YaHei UI", size=9, weight="bold")
         self.bind("<Configure>", lambda e: self._redraw())
@@ -2222,6 +2229,56 @@ class ModelList(tk.Canvas):
         self.bind("<MouseWheel>", self._on_wheel)
         self.bind("<Button-4>", lambda e: self._scroll(-3))
         self.bind("<Button-5>", lambda e: self._scroll(3))
+
+    # ---------------- 滚动条联动 ----------------
+    def attach_scrollbar(self, sb):
+        self._vsb = sb
+        self._update_scrollbar()
+
+    def yscroll(self, *args):
+        """给 ttk.Scrollbar(orient='vertical', command=...) 用。"""
+        if not args:
+            return (0.0, 1.0)
+        try:
+            op = args[0]
+            if op == "moveto":
+                frac = float(args[1])
+                h = self.winfo_height()
+                body_h = max(1, h - self.HEAD_H)
+                total = max(1, len(self._rows) * self.ROW_H)
+                max_off = max(0, total - body_h)
+                new = int(round(frac * total))
+                self._offset = max(0, min(max_off, new))
+                self._redraw()
+            elif op == "scroll":
+                amount = int(float(args[1]))
+                what = args[2] if len(args) > 2 else "units"
+                if what == "pages":
+                    h = self.winfo_height()
+                    body_h = max(1, h - self.HEAD_H)
+                    rows = max(1, int(body_h // self.ROW_H) - 1)
+                else:
+                    rows = 1
+                self._scroll(amount * rows)
+        except Exception:
+            pass
+
+    def _update_scrollbar(self):
+        sb = self._vsb
+        if sb is None:
+            return
+        try:
+            h = self.winfo_height()
+            body_h = max(1, h - self.HEAD_H)
+            total = len(self._rows) * self.ROW_H
+            if total <= body_h or h <= self.HEAD_H + 1:
+                sb.set(0.0, 1.0)
+            else:
+                first = self._offset / float(total)
+                last = (self._offset + body_h) / float(total)
+                sb.set(first, min(1.0, last))
+        except Exception:
+            pass
 
     # ---------------- 数据 ----------------
     def set_rows(self, rows):
@@ -2275,6 +2332,7 @@ class ModelList(tk.Canvas):
             self._draw_row(self._rows[i], y, w)
         # 表头最后画：盖住滚到表头区域上方的半行
         self._draw_header(w)
+        self._update_scrollbar()
 
     def _draw_header(self, w):
         top = self.HEAD_H
@@ -2385,6 +2443,7 @@ class BenchApp(tk.Tk):
         self.cancel_event = threading.Event()
         self.running = False
         self.run_id = 0              # 运行代号，用于丢弃停止后的残留数据
+        self._hist_dlg = None        # 检测历史弹窗
         self._rows_capped = False
         self._rows_capped_notified = False
         self._q = queue.Queue()
@@ -2392,6 +2451,7 @@ class BenchApp(tk.Tk):
         self._proc = None                # 压测工作进程
         self._stop_file = None           # 子进程的停止标记文件
         self.probe_results = {}          # 模型检测结果 {model: {status, latency_ms, ...}}
+        self.probe_history = self._load_probe_history()  # 持久化的检测历史统计
         self._probe_gen = 0              # 检测轮次代号，丢弃过期结果
         self._probe_checking = False
         self.auto_interval = 0           # 模型自动检测间隔（分钟，0=关闭）
@@ -2644,6 +2704,11 @@ class BenchApp(tk.Tk):
         # 模型检测按钮：紧跟在「同步模型」右边
         self.btn_probe = ttk.Button(row1, text=_T("模型检测"), command=self.on_probe)
         self.btn_probe.pack(side="left", padx=(6, 0))
+        # 检测历史按钮：紧跟在「模型检测」右边
+        self.btn_probe_hist = ttk.Button(
+            row1, text=_T("检测历史"), width=_btn_w(_T("检测历史"), 9),
+            command=self.on_probe_history)
+        self.btn_probe_hist.pack(side="left", padx=(6, 0))
         # 代理配置按钮：紧跟在「模型检测」右边
         self.btn_proxy = ttk.Button(row1, text=_T("代理配置"), width=_btn_w(_T("代理配置"), 9), command=self.on_proxy_config)
         self.btn_proxy.pack(side="left", padx=(6, 0))
@@ -2683,8 +2748,16 @@ class BenchApp(tk.Tk):
         ttk.Entry(left, textvariable=self.v_filter).pack(fill="x", padx=6, pady=(0, 4))
 
         # 模型列表：自绘 Canvas（只给「模型 ID」列文字着色，其余列保持默认色）
-        self.model_list = ModelList(left, on_toggle=self.on_toggle_model)
-        self.model_list.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        list_box = ttk.Frame(left)
+        list_box.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        list_box.rowconfigure(0, weight=1)
+        list_box.columnconfigure(0, weight=1)
+        self.model_list = ModelList(list_box, on_toggle=self.on_toggle_model)
+        self.model_list.grid(row=0, column=0, sticky="nsew")
+        self.model_list_sb = ttk.Scrollbar(list_box, orient="vertical",
+                                           command=self.model_list.yscroll)
+        self.model_list_sb.grid(row=0, column=1, sticky="ns")
+        self.model_list.attach_scrollbar(self.model_list_sb)
         self.main_pane = main
         main.add(left, weight=1)
 
@@ -3128,18 +3201,24 @@ class BenchApp(tk.Tk):
         return out
 
     def _center_modal(self, dlg, w=None, h=None):
-        """把模态窗居中到主窗口上方。"""
+        """把模态窗相对主窗口上下左右居中（并限制在屏幕内）。"""
         dlg.update_idletasks()
         ww = int(w) if w else dlg.winfo_reqwidth()
         hh = int(h) if h else dlg.winfo_reqheight()
         try:
             rx, ry = self.winfo_rootx(), self.winfo_rooty()
             rw, rh = self.winfo_width(), self.winfo_height()
-            x = rx + max(0, (rw - ww) // 2)
-            y = ry + max(0, (rh - hh) // 3)
+            x = rx + (rw - ww) // 2
+            y = ry + (rh - hh) // 2
         except Exception:
             x = max(0, (dlg.winfo_screenwidth() - ww) // 2)
-            y = max(0, (dlg.winfo_screenheight() - hh) // 3)
+            y = max(0, (dlg.winfo_screenheight() - hh) // 2)
+        try:
+            sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
+            x = max(0, min(x, sw - ww))
+            y = max(0, min(y, sh - hh))
+        except Exception:
+            pass
         dlg.geometry("%dx%d+%d+%d" % (ww, hh, x, y))
 
     def _ask_text(self, title, prompt, initial=""):
@@ -3631,6 +3710,7 @@ class BenchApp(tk.Tk):
         都会走这个代理，方便抓包排查。留空则关闭代理。
         """
         win = tk.Toplevel(self)
+        win.withdraw()
         win.title(_T("代理配置"))
         win.resizable(False, False)
         win.transient(self)
@@ -3714,6 +3794,14 @@ class BenchApp(tk.Tk):
         # 定位容量：放在所有控件创建完之后，
         # 否则 reqheight 计的是空弹窗的大小，底部按钮行会被压成薄条。
         self._center_dialog(win, 520, 300)
+        win.deiconify()
+        win.lift()
+        try:
+            win.grab_set()
+            win.focus_force()
+        except Exception:
+            pass
+        e.focus_set()
 
     def _center_dialog(self, win, width, height):
         """把弹窗相对主窗口居中显示。
@@ -3966,6 +4054,11 @@ class BenchApp(tk.Tk):
             res = payload.get("results") or {}
             self.probe_results = res if isinstance(res, dict) else {}
             self._probe_checking = False
+            # 把本轮结果累加进持久化历史（成功/失败次数、最近成功/失败、最快/最慢响应）
+            try:
+                self._record_probe_history(self.probe_results)
+            except Exception:
+                pass
             try:
                 self.render_models()
             except Exception:
@@ -3996,6 +4089,290 @@ class BenchApp(tk.Tk):
                 self.log(_T("模型检测失败: %s") % msg)
             except Exception:
                 pass
+
+    # ---------------- 模型检测历史（持久化） ----------------
+    def _probe_history_path(self):
+        try:
+            d = CONFIG_DIR
+        except Exception:
+            d = ""
+        return os.path.join(d, "probe_history.json")
+
+    def _load_probe_history(self):
+        """读取检测历史统计文件；损坏或不存在时返回空结构。"""
+        try:
+            path = self._probe_history_path()
+            if not os.path.exists(path):
+                return {"models": {}}
+            with open(path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            models = data.get("models") if isinstance(data, dict) else None
+            if not isinstance(models, dict):
+                return {"models": {}}
+            clean = {}
+            for name, st in models.items():
+                if not isinstance(st, dict):
+                    continue
+                try:
+                    clean[str(name)] = {
+                        "ok": max(0, int(st.get("ok") or 0)),
+                        "fail": max(0, int(st.get("fail") or 0)),
+                        "last_ok": str(st.get("last_ok") or ""),
+                        "last_fail": str(st.get("last_fail") or ""),
+                        "min_ms": max(0, int(st.get("min_ms") or 0)),
+                        "max_ms": max(0, int(st.get("max_ms") or 0)),
+                    }
+                except Exception:
+                    continue
+            return {"models": clean}
+        except Exception:
+            return {"models": {}}
+
+    def _save_probe_history(self):
+        """原子写入 probe_history.json，保证跨次启动可查看。"""
+        try:
+            d = CONFIG_DIR
+            if not os.path.isdir(d):
+                os.makedirs(d, exist_ok=True)
+            data = {
+                "models": self.probe_history.get("models", {}),
+                "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            path = self._probe_history_path()
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+            return True
+        except Exception as e:
+            try:
+                self.log(_T("保存检测历史失败: %s") % e)
+            except Exception:
+                pass
+            return False
+
+    def _record_probe_history(self, results):
+        """把一轮检测结果累加到历史统计。
+
+        成功/失败次数累加；记录最近成功/最近失败时间；
+        最快/最慢响应只统计成功请求的耗时（失败/超时不算响应速度）。
+        """
+        if not isinstance(results, dict) or not results:
+            return
+        hist = self.probe_history.setdefault("models", {})
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        for m, info in results.items():
+            if not isinstance(info, dict):
+                continue
+            st = hist.get(str(m))
+            if not isinstance(st, dict):
+                st = {"ok": 0, "fail": 0, "last_ok": "", "last_fail": "",
+                      "min_ms": 0, "max_ms": 0}
+                hist[str(m)] = st
+            try:
+                lat = int(info.get("latency_ms") or 0)
+            except Exception:
+                lat = 0
+            if info.get("status") == "ok":
+                st["ok"] = int(st.get("ok") or 0) + 1
+                st["last_ok"] = now
+                if lat > 0:
+                    mn = int(st.get("min_ms") or 0)
+                    mx = int(st.get("max_ms") or 0)
+                    st["min_ms"] = lat if mn <= 0 else min(mn, lat)
+                    st["max_ms"] = lat if mx <= 0 else max(mx, lat)
+            else:
+                st["fail"] = int(st.get("fail") or 0) + 1
+                st["last_fail"] = now
+        self._save_probe_history()
+
+    def _clear_probe_history(self):
+        """清空检测历史并写回空文件。"""
+        self.probe_history = {"models": {}}
+        self._save_probe_history()
+
+    @staticmethod
+    def _fmt_ms(v):
+        try:
+            v = int(v or 0)
+        except Exception:
+            v = 0
+        if v <= 0:
+            return "—"
+        if v < 1000:
+            return "%d ms" % v
+        return "%.2f s" % (v / 1000.0)
+
+    def on_probe_history(self):
+        """打开「检测历史」弹窗：展示每个模型的累计成功/失败次数与耗时统计。"""
+        old = getattr(self, "_hist_dlg", None)
+        if old is not None:
+            try:
+                if old.winfo_exists():
+                    old.lift()
+                    return
+            except Exception:
+                pass
+        win = tk.Toplevel(self)
+        win.withdraw()
+        win.title(_T("检测历史"))
+        try:
+            win.transient(self)
+        except Exception:
+            pass
+        self._hist_dlg = win
+
+        body = ttk.Frame(win, padding=(14, 12, 14, 12))
+        body.pack(fill="both", expand=True)
+        lbl_sum = ttk.Label(body, text="", justify="left")
+        lbl_sum.pack(anchor="w", pady=(0, 8))
+
+        box = ttk.Frame(body)
+        box.pack(fill="both", expand=True)
+        cols = ("model", "ok", "fail", "rate", "last_ok", "last_fail", "min_ms", "max_ms")
+        tv = ttk.Treeview(box, columns=cols, show="headings", selectmode="browse", height=13)
+        tv.heading("model", text=_T("模型"))
+        tv.heading("ok", text=_T("成功"))
+        tv.heading("fail", text=_T("失败"))
+        tv.heading("rate", text=_T("成功率(%)"))
+        tv.heading("last_ok", text=_T("最近成功"))
+        tv.heading("last_fail", text=_T("最近失败"))
+        tv.heading("min_ms", text=_T("最快响应"))
+        tv.heading("max_ms", text=_T("最慢响应"))
+        tv.column("model", width=240, stretch=True)
+        tv.column("ok", width=54, stretch=False, anchor="center")
+        tv.column("fail", width=54, stretch=False, anchor="center")
+        tv.column("rate", width=82, stretch=False, anchor="center")
+        tv.column("last_ok", width=132, stretch=False, anchor="center")
+        tv.column("last_fail", width=132, stretch=False, anchor="center")
+        tv.column("min_ms", width=88, stretch=False, anchor="center")
+        tv.column("max_ms", width=88, stretch=False, anchor="center")
+        vsb = ttk.Scrollbar(box, orient="vertical", command=tv.yview)
+        tv.configure(yscrollcommand=vsb.set)
+        tv.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        box.rowconfigure(0, weight=1)
+        box.columnconfigure(0, weight=1)
+        hist_sort = {"col": "", "rev": False}
+
+        def refresh():
+            tv.delete(*tv.get_children())
+            models = (self.probe_history or {}).get("models") or {}
+            items = [(str(k), v) for k, v in models.items() if isinstance(v, dict)]
+
+            def _hv(kv, col):
+                name, st = kv
+                if col == "model":
+                    return name.lower()
+                if col in ("ok", "fail"):
+                    return int(st.get(col) or 0)
+                if col == "rate":
+                    ok = int(st.get("ok") or 0)
+                    fail = int(st.get("fail") or 0)
+                    n = ok + fail
+                    return (ok / float(n)) if n > 0 else -1.0
+                if col == "last_ok":
+                    return str(st.get("last_ok") or "")
+                if col == "last_fail":
+                    return str(st.get("last_fail") or "")
+                if col in ("min_ms", "max_ms"):
+                    v = int(st.get(col) or 0)
+                    return v if v > 0 else -1
+                return ""
+
+            scol = hist_sort["col"]
+            if scol:
+                items.sort(key=lambda kv: _hv(kv, scol), reverse=hist_sort["rev"])
+            else:
+                # 默认：最近有活动的排前面，其次按模型名
+                items.sort(key=lambda kv: kv[0].lower())
+                items.sort(key=lambda kv: max(str(kv[1].get("last_ok") or ""),
+                                              str(kv[1].get("last_fail") or "")),
+                           reverse=True)
+            total_ok = total_fail = 0
+            for name, st in items:
+                ok = int(st.get("ok") or 0)
+                fail = int(st.get("fail") or 0)
+                total_ok += ok
+                total_fail += fail
+                n = ok + fail
+                rate = ("%.1f%%" % (ok * 100.0 / n)) if n > 0 else "—"
+                tv.insert("", "end", values=(
+                    name, ok, fail, rate,
+                    st.get("last_ok") or "—",
+                    st.get("last_fail") or "—",
+                    self._fmt_ms(st.get("min_ms")),
+                    self._fmt_ms(st.get("max_ms")),
+                ))
+            if items:
+                n_all = total_ok + total_fail
+                overall = ("%.1f%%" % (total_ok * 100.0 / n_all)) if n_all > 0 else "—"
+                lbl_sum.configure(
+                    text=_T("共 %d 个模型，累计成功 %d 次，失败 %d 次，总成功率 %s")
+                         % (len(items), total_ok, total_fail, overall))
+            else:
+                lbl_sum.configure(text=_T("暂无检测记录"))
+
+        def on_head_sort(col):
+            if hist_sort["col"] == col:
+                hist_sort["rev"] = not hist_sort["rev"]
+            else:
+                hist_sort["col"] = col
+                hist_sort["rev"] = False
+            refresh()
+
+        for c in cols:
+            tv.heading(c, command=lambda cc=c: on_head_sort(cc))
+
+        def close():
+            try:
+                win.grab_release()
+            except Exception:
+                pass
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            self._hist_dlg = None
+
+        def do_clear():
+            pick = _dialog(win, _T("确认清空"),
+                           _T("确定清空全部检测历史数据吗？此操作不可恢复。"),
+                           [("no", _T("取消")), ("yes", _T("确定清空"))],
+                           default="no", escape="no")
+            try:
+                win.grab_set()
+                win.lift()
+            except Exception:
+                pass
+            if pick != "yes":
+                return
+            self._clear_probe_history()
+            refresh()
+            try:
+                self.log(_T("已清空检测历史"))
+            except Exception:
+                pass
+
+        bar = ttk.Frame(body)
+        bar.pack(fill="x", pady=(10, 0))
+        ttk.Button(bar, text=_T("清空数据"), width=_btn_w(_T("清空数据"), 9),
+                   command=do_clear).pack(side="left")
+        ttk.Button(bar, text=_T("关闭"), width=_btn_w(_T("关闭"), 6),
+                   command=close).pack(side="right")
+
+        win.protocol("WM_DELETE_WINDOW", close)
+        win.bind("<Escape>", lambda e: close())
+        refresh()
+        win.update_idletasks()
+        self._center_dialog(win, max(860, win.winfo_reqwidth()), max(520, win.winfo_reqheight()))
+        win.deiconify()
+        win.lift()
+        try:
+            win.grab_set()
+            win.focus_force()
+        except Exception:
+            pass
 
     # ---------------- 模型列表交互 ----------------
     def on_toggle_model(self, mid):
@@ -4396,9 +4773,13 @@ class BenchApp(tk.Tk):
         raw_response = rec.get("raw_response", "") or ""
 
         win = tk.Toplevel(self)
+        win.withdraw()
         win.title(_T("请求详情 #%s - %s") % (idx, rec["model"]))
         win.minsize(560, 400)
-        self._center_dialog(win, 820, 640)
+        try:
+            win.transient(self)
+        except Exception:
+            pass
 
         # --- 标签页容器 ---
         nb = ttk.Notebook(win)
@@ -4555,6 +4936,8 @@ class BenchApp(tk.Tk):
         # 定位容量：放在所有控件创建完之后，
         # 否则 reqheight 计的是空弹窗的大小，底部按钮行会被压成薄条。
         self._center_dialog(win, 820, 640)
+        win.deiconify()
+        win.lift()
 
     def copy_to_clipboard(self, text):
         """复制文本到剪贴板"""
