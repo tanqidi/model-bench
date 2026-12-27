@@ -1900,6 +1900,9 @@ class ModelList(tk.Canvas):
 class BenchApp(tk.Tk):
     def __init__(self):
         super().__init__()
+        self.profiles = []            # 保存的多个地址/Key 方案
+        self.active_profile = ""      # 当前选中的方案名
+        self._prof_dlg = None         # 配置方案弹窗（仅用于测试/定位）
         # GIL 切换间隔调小：压测时几十个网络线程在跑，默认 5ms 间隔会让
         # UI 线程迟迟拿不到 GIL，表现为界面卡住。1ms 能保持界面响应。
         try:
@@ -2131,14 +2134,18 @@ class BenchApp(tk.Tk):
         row0.grid(row=0, column=0, columnspan=7, sticky="we", padx=(8, 8), pady=4)
         top.columnconfigure(0, weight=1)
         ttk.Label(row0, text=_T("模型地址:")).pack(side="left", padx=(0, 4))
-        self.e_base = ttk.Entry(row0, textvariable=self.v_base, width=26)
+        self.e_base = ttk.Entry(row0, textvariable=self.v_base, width=22)
         self.e_base.pack(side="left")
         ttk.Checkbutton(row0, text=_T("自动补 /v1"), variable=self.v_auto_v1).pack(side="left", padx=(8, 0))
         ttk.Label(row0, text="API Key:").pack(side="left", padx=(16, 4))
-        self.e_key = ttk.Entry(row0, textvariable=self.v_key, show="●")
+        self.e_key = ttk.Entry(row0, textvariable=self.v_key, show="●", width=10)
         self.e_key.pack(side="left", fill="x", expand=True)
         ttk.Button(row0, text=_T("显示"), width=6, command=self.toggle_key).pack(side="left", padx=6)
         ttk.Checkbutton(row0, text=_T("记住 Key"), variable=self.v_remember).pack(side="left", padx=(4, 0))
+        self.btn_profiles = ttk.Button(row0, text=_T("配置方案…"),
+                                       width=_btn_w(_T("配置方案…"), 10),
+                                       command=self.open_profiles)
+        self.btn_profiles.pack(side="left", padx=(8, 6))
 
         # 第二行：路径设置 + 同步按钮，左对齐紧凑排在一起
         row1 = ttk.Frame(top)
@@ -2464,6 +2471,9 @@ class BenchApp(tk.Tk):
                     # 同步下来的模型（每次同步覆盖旧的）
                     "models": list(self.models),
                     "checked": sorted(self.checked),
+                    # 多套地址 / Key 方案（切换用；地址、Key 明文保存在本机配置）
+                    "profiles": [dict(p) for p in getattr(self, "profiles", [])],
+                    "active_profile": getattr(self, "active_profile", ""),
                     "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}
             if self.v_remember.get():
                 k = (self.v_key.get() or "").strip()
@@ -2496,6 +2506,11 @@ class BenchApp(tk.Tk):
         if lang in ("zh", "en"):
             set_lang(lang)
         self.v_base.set(c.get("base", ""))
+        self.profiles = self._normalize_profiles(c.get("profiles"))
+        self.active_profile = str(c.get("active_profile") or "")
+        if self.active_profile and not any(p["name"] == self.active_profile
+                                            for p in self.profiles):
+            self.active_profile = ""
         self.v_key.set(c.get("key", ""))
         self.v_auto_v1.set(c.get("auto_v1", True))
         self.v_remember.set(c.get("remember", True))
@@ -2574,6 +2589,468 @@ class BenchApp(tk.Tk):
 
     def toggle_key(self):
         self.e_key.configure(show="" if self.e_key.cget("show") else "●")
+
+    # ---------------- 配置方案（多套地址 / Key 切换） ----------------
+    @staticmethod
+    def _mask_key(key):
+        k = str(key or "").strip()
+        if not k:
+            return _T("(无)")
+        if len(k) <= 4:
+            return "****"
+        return "****" + k[-4:]
+
+    @staticmethod
+    def _profile_default_name(base):
+        b = str(base or "").strip()
+        if not b:
+            return _T("新方案")
+        try:
+            host = urllib.parse.urlsplit(b if "://" in b else "http://" + b).hostname or ""
+        except Exception:
+            host = ""
+        return host or _T("新方案")
+
+    def _normalize_profiles(self, raw):
+        out = []
+        if not isinstance(raw, list):
+            return out
+        for p in raw:
+            if not isinstance(p, dict):
+                continue
+            name = str(p.get("name") or "").strip()
+            if not name:
+                continue
+            out.append({"name": name,
+                        "base": str(p.get("base") or ""),
+                        "key": str(p.get("key") or ""),
+                        "auto_v1": bool(p.get("auto_v1", True))})
+        return out
+
+    def _center_modal(self, dlg, w=None, h=None):
+        """把模态窗居中到主窗口上方。"""
+        dlg.update_idletasks()
+        ww = int(w) if w else dlg.winfo_reqwidth()
+        hh = int(h) if h else dlg.winfo_reqheight()
+        try:
+            rx, ry = self.winfo_rootx(), self.winfo_rooty()
+            rw, rh = self.winfo_width(), self.winfo_height()
+            x = rx + max(0, (rw - ww) // 2)
+            y = ry + max(0, (rh - hh) // 3)
+        except Exception:
+            x = max(0, (dlg.winfo_screenwidth() - ww) // 2)
+            y = max(0, (dlg.winfo_screenheight() - hh) // 3)
+        dlg.geometry("%dx%d+%d+%d" % (ww, hh, x, y))
+
+    def _ask_text(self, title, prompt, initial=""):
+        """带单行输入框的模态弹窗：确定返回文本，取消/关闭返回 None。"""
+        dlg = tk.Toplevel(self)
+        dlg.withdraw()
+        dlg.title(title)
+        dlg.resizable(False, False)
+        try:
+            dlg.transient(self)
+        except Exception:
+            pass
+        result = {"value": None}
+        body = ttk.Frame(dlg, padding=(18, 16, 18, 14))
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=prompt).pack(anchor="w")
+        var = tk.StringVar(value=initial)
+        ent = ttk.Entry(body, textvariable=var, width=42)
+        ent.pack(fill="x", pady=(6, 0))
+
+        def ok(*a):
+            v = (var.get() or "").strip()
+            if not v:
+                _alert(dlg, _T("提示"), _T("请输入方案名称"))
+                try:
+                    dlg.grab_set()
+                    ext_focus()
+                except Exception:
+                    pass
+                return
+            result["value"] = v
+            try:
+                dlg.grab_release()
+            except Exception:
+                pass
+            dlg.destroy()
+
+        def ext_focus():
+            try:
+                ent.focus_set()
+            except Exception:
+                pass
+
+        def cancel(*a):
+            try:
+                dlg.grab_release()
+            except Exception:
+                pass
+            dlg.destroy()
+
+        bar = ttk.Frame(body)
+        bar.pack(fill="x", pady=(12, 0))
+        ttk.Button(bar, text=_T("取消"), width=_btn_w(_T("取消"), 8),
+                   command=cancel).pack(side="right", padx=(8, 0))
+        ttk.Button(bar, text=_T("确定"), width=_btn_w(_T("确定"), 8),
+                   command=ok).pack(side="right")
+        dlg.protocol("WM_DELETE_WINDOW", cancel)
+        dlg.bind("<Escape>", lambda e: cancel())
+        dlg.bind("<Return>", lambda e: ok())
+        self._center_modal(dlg)
+        dlg.deiconify()
+        dlg.lift()
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+        ent.focus_set()
+        try:
+            ent.selection_range(0, "end")
+        except Exception:
+            pass
+        dlg.wait_window()
+        return result["value"]
+
+    def _profile_form(self, title, profile):
+        """编辑方案表单。确定返回 {name, base, key, auto_v1}，取消返回 None。"""
+        p = profile or {}
+        dlg = tk.Toplevel(self)
+        dlg.withdraw()
+        dlg.title(title)
+        dlg.resizable(False, False)
+        try:
+            dlg.transient(self)
+        except Exception:
+            pass
+        result = {"value": None}
+        body = ttk.Frame(dlg, padding=(18, 16, 18, 14))
+        body.pack(fill="both", expand=True)
+
+        v_name = tk.StringVar(value=str(p.get("name") or ""))
+        v_base = tk.StringVar(value=str(p.get("base") or ""))
+        v_key = tk.StringVar(value=str(p.get("key") or ""))
+        v_v1 = tk.BooleanVar(value=bool(p.get("auto_v1", True)))
+
+        form = ttk.Frame(body)
+        form.pack(fill="x")
+        ttk.Label(form, text=_T("名称:")).grid(row=0, column=0, sticky="w", pady=4)
+        e_name = ttk.Entry(form, textvariable=v_name, width=46)
+        e_name.grid(row=0, column=1, sticky="we", padx=(8, 0), pady=4)
+        ttk.Label(form, text=_T("模型地址:")).grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(form, textvariable=v_base, width=46).grid(row=1, column=1, sticky="we",
+                                                           padx=(8, 0), pady=4)
+        ttk.Label(form, text="API Key:").grid(row=2, column=0, sticky="w", pady=4)
+        e_key = ttk.Entry(form, textvariable=v_key, width=46, show="●")
+        e_key.grid(row=2, column=1, sticky="we", padx=(8, 0), pady=4)
+        ttk.Checkbutton(form, text=_T("自动补 /v1"), variable=v_v1).grid(
+            row=3, column=1, sticky="w", padx=(8, 0), pady=(4, 0))
+
+        def toggle():
+            e_key.configure(show="" if e_key.cget("show") else "●")
+
+        ttk.Button(form, text=_T("显示"), width=_btn_w(_T("显示"), 6),
+                   command=toggle).grid(row=2, column=2, padx=(6, 0))
+
+        def ok(*a):
+            name = (v_name.get() or "").strip()
+            base = (v_base.get() or "").strip()
+            if not name:
+                _alert(dlg, _T("提示"), _T("请输入方案名称"))
+                try:
+                    dlg.grab_set()
+                except Exception:
+                    pass
+                return
+            if not base:
+                _alert(dlg, _T("提示"), _T("请填写模型地址"))
+                try:
+                    dlg.grab_set()
+                except Exception:
+                    pass
+                return
+            result["value"] = {"name": name, "base": base,
+                               "key": (v_key.get() or "").strip(),
+                               "auto_v1": bool(v_v1.get())}
+            try:
+                dlg.grab_release()
+            except Exception:
+                pass
+            dlg.destroy()
+
+        def cancel(*a):
+            try:
+                dlg.grab_release()
+            except Exception:
+                pass
+            dlg.destroy()
+
+        bar = ttk.Frame(body)
+        bar.pack(fill="x", pady=(14, 0))
+        ttk.Button(bar, text=_T("取消"), width=_btn_w(_T("取消"), 8),
+                   command=cancel).pack(side="right", padx=(8, 0))
+        ttk.Button(bar, text=_T("确定"), width=_btn_w(_T("确定"), 8),
+                   command=ok).pack(side="right")
+        dlg.protocol("WM_DELETE_WINDOW", cancel)
+        dlg.bind("<Escape>", lambda e: cancel())
+        dlg.bind("<Return>", lambda e: ok())
+        self._center_modal(dlg)
+        dlg.deiconify()
+        dlg.lift()
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+        e_name.focus_set()
+        dlg.wait_window()
+        return result["value"]
+
+    def open_profiles(self):
+        """「配置方案…」管理窗：使用 / 保存当前 / 编辑 / 删除。"""
+        if self.running or getattr(self, "_probe_checking", False):
+            _alert(self, _T("提示"), _T("正在同步或测试中，无法切换方案"))
+            return
+        old = getattr(self, "_prof_dlg", None)
+        if old is not None:
+            try:
+                if old.winfo_exists():
+                    old.lift()
+                    return
+            except Exception:
+                pass
+
+        dlg = tk.Toplevel(self)
+        self._prof_dlg = dlg
+        dlg.withdraw()
+        dlg.title(_T("配置方案"))
+        dlg.resizable(False, False)
+        try:
+            dlg.transient(self)
+        except Exception:
+            pass
+        body = ttk.Frame(dlg, padding=(16, 14, 16, 12))
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=_T("选择一个已保存的方案，或把当前地址和 Key 保存为新方案。"),
+                  wraplength=600, justify="left").pack(anchor="w")
+
+        box = ttk.Frame(body)
+        box.pack(fill="both", expand=True, pady=(10, 10))
+        cols = ("name", "base", "key")
+        tv = ttk.Treeview(box, columns=cols, show="headings", selectmode="browse", height=7)
+        tv.heading("name", text=_T("名称"))
+        tv.heading("base", text=_T("模型地址"))
+        tv.heading("key", text="API Key")
+        tv.column("name", width=150, stretch=False)
+        tv.column("base", width=320, stretch=True)
+        tv.column("key", width=105, stretch=False)
+        vsb = ttk.Scrollbar(box, orient="vertical", command=tv.yview)
+        tv.configure(yscrollcommand=vsb.set)
+        tv.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        box.rowconfigure(0, weight=1)
+        box.columnconfigure(0, weight=1)
+
+        def alert(msg):
+            _alert(dlg, _T("提示"), msg)
+            try:
+                dlg.grab_set()
+                dlg.lift()
+            except Exception:
+                pass
+
+        def confirm(msg):
+            pick = _dialog(dlg, _T("提示"), msg,
+                           [("no", _T("否")), ("yes", _T("是"))],
+                           default="yes", escape="no")
+            try:
+                dlg.grab_set()
+                dlg.lift()
+            except Exception:
+                pass
+            return pick == "yes"
+
+        def selected():
+            sel = tv.selection()
+            return str(sel[0]) if sel else ""
+
+        def find(name):
+            return next((p for p in self.profiles if p["name"] == name), None)
+
+        def refresh(select=""):
+            tv.delete(*tv.get_children())
+            for p in self.profiles:
+                tv.insert("", "end", iid=p["name"],
+                          values=(p["name"], p["base"], self._mask_key(p["key"])))
+            if select and tv.exists(select):
+                tv.selection_set(select)
+                tv.focus(select)
+                tv.see(select)
+            elif self.profiles:
+                first = self.active_profile if tv.exists(self.active_profile) else self.profiles[0]["name"]
+                tv.selection_set(first)
+                tv.focus(first)
+
+        def on_save_current():
+            base = (self.v_base.get() or "").strip()
+            if not base:
+                alert(_T("请填写模型地址"))
+                return
+            name = self._ask_text(_T("保存为方案"), _T("方案名称:"),
+                                  self._profile_default_name(base))
+            if name is None:
+                return
+            entry = {"name": name, "base": base,
+                     "key": (self.v_key.get() or "").strip(),
+                     "auto_v1": bool(self.v_auto_v1.get())}
+            oldp = find(name)
+            if oldp is not None:
+                if not confirm(_T("方案已存在: %s，是否覆盖？") % name):
+                    return
+                oldp.update(entry)
+                msg = _T("已覆盖方案: %s")
+            else:
+                self.profiles.append(entry)
+                msg = _T("已保存方案: %s")
+            self.active_profile = name
+            self.save_config()
+            refresh(select=name)
+            self.lbl_status.configure(text=msg % name)
+            self.log(msg % name)
+
+        def on_use():
+            name = selected()
+            prof = find(name) if name else None
+            if prof is None:
+                alert(_T("请先选中一个方案"))
+                return
+            if self.use_profile(name, parent=dlg):
+                close()
+
+        def on_edit():
+            name = selected()
+            prof = find(name) if name else None
+            if prof is None:
+                alert(_T("请先选中一个方案"))
+                return
+            newp = self._profile_form(_T("编辑方案"), prof)
+            if not newp:
+                return
+            if newp["name"] != prof["name"] and find(newp["name"]) is not None:
+                alert(_T("方案名称已存在: %s") % newp["name"])
+                return
+            old_name = prof["name"]
+            prof.update(newp)
+            if self.active_profile == old_name:
+                self.active_profile = prof["name"]
+            self.save_config()
+            refresh(select=prof["name"])
+
+        def on_delete():
+            name = selected()
+            prof = find(name) if name else None
+            if prof is None:
+                alert(_T("请先选中一个方案"))
+                return
+            if not confirm(_T("确定删除方案「%s」吗？") % name):
+                return
+            self.profiles = [p for p in self.profiles if p["name"] != name]
+            if self.active_profile == name:
+                self.active_profile = ""
+            self.save_config()
+            refresh()
+            self.log(_T("已删除方案: %s") % name)
+
+        def close():
+            try:
+                dlg.grab_release()
+            except Exception:
+                pass
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+            self._prof_dlg = None
+
+        tv.bind("<Double-1>", lambda e: on_use())
+
+        bar = ttk.Frame(body)
+        bar.pack(fill="x")
+        ttk.Button(bar, text=_T("保存为方案"), width=_btn_w(_T("保存为方案"), 10),
+                   command=on_save_current).pack(side="left", padx=(0, 6))
+        ttk.Button(bar, text=_T("编辑"), width=_btn_w(_T("编辑"), 6),
+                   command=on_edit).pack(side="left", padx=(0, 6))
+        ttk.Button(bar, text=_T("删除"), width=_btn_w(_T("删除"), 6),
+                   command=on_delete).pack(side="left")
+        ttk.Button(bar, text=_T("关闭"), width=_btn_w(_T("关闭"), 6),
+                   command=close).pack(side="right", padx=(6, 0))
+        ttk.Button(bar, text=_T("使用"), width=_btn_w(_T("使用"), 6),
+                   command=on_use).pack(side="right")
+
+        dlg.protocol("WM_DELETE_WINDOW", close)
+        dlg.bind("<Escape>", lambda e: close())
+
+        # 默认选中当前方案所在行；列表为空时提示先保存
+        refresh()
+        self._center_modal(dlg, w=640)
+        dlg.deiconify()
+        dlg.lift()
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+        dlg.wait_window()
+
+    def use_profile(self, name, parent=None):
+        """切换到指定方案：回填地址/Key，并清空模型列表与检测/测试结果。"""
+        alert_parent = parent or self
+        prof = next((p for p in self.profiles if p["name"] == name), None)
+        if prof is None:
+            _alert(alert_parent, _T("提示"), _T("方案不存在"))
+            return False
+        if self.running or getattr(self, "_probe_checking", False):
+            _alert(alert_parent, _T("提示"), _T("正在同步或测试中，无法切换方案"))
+            return False
+        try:
+            if self.btn_sync.instate(["disabled"]):
+                _alert(alert_parent, _T("提示"), _T("正在同步或测试中，无法切换方案"))
+                return False
+        except Exception:
+            pass
+        self.v_base.set(prof.get("base", ""))
+        self.v_key.set(prof.get("key", ""))
+        self.v_auto_v1.set(bool(prof.get("auto_v1", True)))
+        self.active_profile = name
+        # 换网关后旧模型、勾选、检测结果、压测结果全属于上一个地址，全部清空，
+        # 等用户重新点「同步模型」
+        self._probe_gen = getattr(self, "_probe_gen", 0) + 1
+        self._probe_checking = False
+        self.probe_results = {}
+        self.models = []
+        self.checked = set()
+        self.records = []
+        self.summary = {}
+        try:
+            self.tree_detail.delete(*self.tree_detail.get_children())
+            self.tree_sum.delete(*self.tree_sum.get_children())
+        except Exception:
+            pass
+        self.render_models()
+        if getattr(self, "replayer", None) is not None:
+            try:
+                self.replayer._reload_models()
+            except Exception:
+                pass
+        self.save_config()
+        try:
+            self.btn_sync.configure(state="normal")
+            self.btn_probe.configure(state="normal")
+            self.lbl_status.configure(text=_T("已切换到方案: %s（请重新同步模型）") % name)
+        except Exception:
+            pass
+        self.log(_T("已切换到方案: %s，已清空模型列表，请重新同步模型") % name)
+        return True
 
     # ---------------- 配置目录 ----------------
     def on_open_config_dir(self):
