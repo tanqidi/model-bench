@@ -1262,7 +1262,7 @@ def s2a_default_cfg():
             "auth_mode": "token", "email": "", "password": "",
             "fail_rounds": S2A_DEFAULT_FAIL_ROUNDS,
             "max_remove_pct": S2A_DEFAULT_MAX_REMOVE_PCT,
-            "auto_enable": True}
+            "auto_enable": True, "acct_search": "nvapi"}
 
 
 def s2a_clean_token(raw):
@@ -1298,6 +1298,7 @@ def s2a_normalize_cfg(raw):
         mp = S2A_DEFAULT_MAX_REMOVE_PCT
     out["max_remove_pct"] = max(1, min(100, mp))
     out["auto_enable"] = bool(raw.get("auto_enable", True))
+    out["acct_search"] = str(raw.get("acct_search") or "nvapi").strip() or "nvapi"
     return out
 
 
@@ -1609,6 +1610,331 @@ def s2a_authed_request(cfg, url, method="GET", payload=None, timeout=20):
         if token2 != token:
             status, text, obj = s2a_api_request(url, token2, method, payload, timeout=timeout)
     return status, text, obj, ""
+
+
+def s2a_groups_url(base, page=1, page_size=50):
+    """分组列表接口地址（与后台页面一致的查询参数）。"""
+    base = str(base or "").strip().rstrip("/")
+    if not base:
+        return ""
+    if "://" not in base:
+        base = "https://" + base
+    low = base.lower()
+    idx = low.find("/api/v1")
+    if idx >= 0:
+        base = base[:idx]
+    q = ("page=%d&page_size=%d&status=&sort_by=sort_order&sort_order=asc"
+         "&timezone=Asia%%2FShanghai" % (int(page), int(page_size)))
+    return "%s/api/v1/admin/groups?%s" % (base.rstrip("/"), q)
+
+
+def s2a_list_groups(cfg, timeout=20):
+    """拉取 sub2api 分组列表，返回 (groups, error)，groups 为 [(id_str, name), ...]。
+
+    账号密码模式会自动完成登录/续期；未登录（缺凭据或登录失败）时返回原因，
+    由界面提示用户先完成登录。
+    """
+    cfg = s2a_normalize_cfg(cfg)
+    base = str(cfg.get("base") or "").strip()
+    if not base:
+        return [], "未填写 sub2api 地址"
+    mode = str(cfg.get("auth_mode") or "token").strip().lower()
+    if mode == "password":
+        if not cfg.get("email") or not cfg.get("password"):
+            return [], "请先填写邮箱和密码完成登录"
+    elif not cfg.get("token"):
+        return [], "请先填写 Admin Token 完成登录"
+    groups = []
+    page = 1
+    while page <= 20:
+        url = s2a_groups_url(base, page, 50)
+        status, text, obj, auth_err = s2a_authed_request(cfg, url, "GET", timeout=timeout)
+        if auth_err:
+            return [], auth_err
+        if status != 200 or not isinstance(obj, dict) or obj.get("code") not in (0, None):
+            return [], s2a_err_text(status, text, obj if isinstance(obj, dict) else None)
+        data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+        items = data.get("items") if isinstance(data.get("items"), list) else []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            gid = it.get("id")
+            if gid is None:
+                continue
+            groups.append((str(gid), str(it.get("name") or "").strip()))
+        try:
+            pages = int(data.get("pages") or 1)
+        except Exception:
+            pages = 1
+        if page >= pages:
+            break
+        page += 1
+    return groups, ""
+
+
+# ---------- sub2api 账号模型批量同步（拉上游 /models，批量写入匹配账号 model_mapping） ----------
+S2A_ACCOUNTS_PAGE_SIZE = 500
+
+
+def s2a_site_base(base):
+    """把用户填写的 sub2api 地址规整成站点根地址（去掉 /api/v1 及之后路径）。"""
+    b = str(base or "").strip().rstrip("/")
+    if not b:
+        return ""
+    if "://" not in b:
+        b = "https://" + b
+    low = b.lower()
+    idx = low.find("/api/v1")
+    if idx >= 0:
+        b = b[:idx]
+    return b.rstrip("/")
+
+
+def s2a_accounts_url(base, page=1, page_size=S2A_ACCOUNTS_PAGE_SIZE, search=""):
+    """sub2api 账号列表接口地址（按 id 升序分页，避免并发刷新排序导致漏页/重复）。"""
+    b = s2a_site_base(base)
+    if not b:
+        return ""
+    q = urllib.parse.urlencode([
+        ("page", int(page)), ("page_size", int(page_size)),
+        ("platform", ""), ("status", ""), ("type", ""), ("privacy_mode", ""),
+        ("group", ""), ("search", str(search or "")),
+        ("lite", 1), ("include_scheduler_score", 0),
+        ("sort_by", "id"), ("sort_order", "asc"),
+        ("timezone", "Asia/Shanghai"),
+    ])
+    return "%s/api/v1/admin/accounts?%s" % (b, q)
+
+
+def s2a_fetch_accounts(cfg, search="nvapi", page_size=S2A_ACCOUNTS_PAGE_SIZE,
+                       timeout=60, max_pages=200, progress=None):
+    """按关键词分页拉取 sub2api 账号，返回 (accounts, error)。
+
+    accounts 每项只保留：id / name / status / type / platform / credentials / model_mapping。
+    progress(fetched, total, page, pages) 用于界面显示读取进度。
+    """
+    cfg = s2a_normalize_cfg(cfg)
+    base = str(cfg.get("base") or "").strip()
+    if not base:
+        return [], "未填写 sub2api 地址"
+    mode = str(cfg.get("auth_mode") or "token").strip().lower()
+    if mode == "password":
+        if not cfg.get("email") or not cfg.get("password"):
+            return [], "请先填写邮箱和密码完成登录"
+    elif not cfg.get("token"):
+        return [], "请先填写 Admin Token 完成登录"
+    by_id = {}
+    page = 1
+    pages = 1
+    total = 0
+    while page <= pages and page <= max_pages:
+        url = s2a_accounts_url(base, page, page_size, search)
+        status, text, obj, auth_err = s2a_authed_request(cfg, url, "GET", timeout=timeout)
+        if auth_err:
+            return [], auth_err
+        if status != 200 or not isinstance(obj, dict) or obj.get("code") not in (0, None):
+            return [], s2a_err_text(status, text, obj if isinstance(obj, dict) else None)
+        data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+        items = data.get("items") if isinstance(data.get("items"), list) else []
+        try:
+            total = int(data.get("total") or total)
+        except Exception:
+            pass
+        try:
+            pages = max(1, int(data.get("pages") or pages))
+        except Exception:
+            pass
+        for it in items:
+            if not isinstance(it, dict) or it.get("id") is None:
+                continue
+            cred = it.get("credentials") if isinstance(it.get("credentials"), dict) else {}
+            mm = cred.get("model_mapping") if isinstance(cred.get("model_mapping"), dict) else {}
+            by_id[str(it.get("id"))] = {
+                "id": it.get("id"),
+                "name": str(it.get("name") or ""),
+                "status": str(it.get("status") or ""),
+                "type": str(it.get("type") or ""),
+                "platform": str(it.get("platform") or ""),
+                "credentials": dict(cred),
+                "model_mapping": dict(mm),
+            }
+        if progress:
+            progress(len(by_id), total or len(by_id), page, pages)
+        if not items or page >= pages:
+            break
+        page += 1
+    return list(by_id.values()), ""
+
+
+def s2a_desired_mapping(models):
+    """上游 /models 列表 -> 账号 model_mapping（id→id 映射，去重保序）。"""
+    out = {}
+    for m in models or []:
+        m = str(m or "").strip()
+        if m and m not in out:
+            out[m] = m
+    return out
+
+
+def s2a_mapping_equal(a, b):
+    """比较两个 model_mapping 是否一致（忽略键顺序）。"""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    if len(a) != len(b):
+        return False
+    for k, v in b.items():
+        if k not in a:
+            return False
+        if str(a.get(k) or "").strip() != str(v or "").strip():
+            return False
+    return True
+
+
+def _s2a_err_from_response(st, text, obj, batch=False):
+    """从接口响应里取错误文本（批量接口可能把失败放在 data 里）。"""
+    if isinstance(obj, dict):
+        msg = str(obj.get("message") or obj.get("error") or "").strip()
+        if msg:
+            return msg
+    t = (text or "").strip()
+    if batch and t:
+        return t[:200]
+    return s2a_err_text(st, t, obj if isinstance(obj, dict) else None)
+
+
+def _s2a_update_one_account(cfg, site, acct, desired, timeout=30):
+    """逐账号 PUT 更新 model_mapping：带上原非敏感 credentials，避免被清空。"""
+    url = "%s/api/v1/admin/accounts/%s" % (site, acct.get("id"))
+    creds = dict(acct.get("credentials") or {})
+    creds["model_mapping"] = desired
+    st, text, obj, auth_err = s2a_authed_request(
+        cfg, url, "PUT", {"credentials": creds}, timeout=timeout)
+    if auth_err:
+        return False, auth_err
+    if st != 200 or not isinstance(obj, dict) or obj.get("code") not in (0, None):
+        return False, _s2a_err_from_response(st, text, obj)
+    return True, ""
+
+
+def s2a_sync_accounts_models(cfg, catalog, search="nvapi", backup_dir="",
+                             timeout=60, page_size=S2A_ACCOUNTS_PAGE_SIZE,
+                             progress=None):
+    """把 catalog（上游模型列表）批量写入匹配账号的 model_mapping（id→id）。
+
+    - 只更新有差异的账号；未变化的跳过
+    - 写入前把将被修改账号的原 model_mapping 备份到 backup_dir
+    - 优先 POST /admin/accounts/bulk-update（每批 500 个），接口不存在/失败时回退逐账号 PUT
+    - progress(stage, done, total, text)：stage 为 "accounts" / "update"
+    - 返回 (summary, error)；summary: accounts / models / need / updated / failed / unchanged / backup
+    """
+    desired = s2a_desired_mapping(catalog)
+    if not desired:
+        return None, "上游模型列表为空"
+
+    def on_acc(fetched, total, page, pages):
+        if progress:
+            progress("accounts", fetched, total,
+                     _T("正在读取账号: %d/%d") % (fetched, total))
+
+    accounts, err = s2a_fetch_accounts(cfg, search=search, page_size=page_size,
+                                       timeout=timeout, progress=on_acc)
+    if err:
+        return None, err
+    if not accounts:
+        return None, "未找到匹配账号"
+
+    targets = [a for a in accounts if not s2a_mapping_equal(a.get("model_mapping"), desired)]
+    summary = {"accounts": len(accounts), "models": len(desired), "need": len(targets),
+               "updated": 0, "failed": [], "unchanged": len(accounts) - len(targets),
+               "backup": ""}
+    if not targets:
+        return summary, ""
+
+    if backup_dir:
+        try:
+            os.makedirs(backup_dir, exist_ok=True)
+            bp = os.path.join(backup_dir, "upstream_sync_backup_%s.json"
+                              % time.strftime("%Y%m%d_%H%M%S"))
+            with open(bp, "w", encoding="utf-8") as f:
+                json.dump({
+                    "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "search": search,
+                    "new_models": desired,
+                    "accounts": {str(a.get("id")): {"name": a.get("name", ""),
+                                                    "model_mapping": a.get("model_mapping") or {}}
+                                 for a in targets},
+                }, f, ensure_ascii=False)
+            summary["backup"] = bp
+        except Exception:
+            summary["backup"] = ""
+
+    cfg = s2a_normalize_cfg(cfg)
+    site = s2a_site_base(cfg.get("base"))
+    total_need = len(targets)
+    done_n = [0]
+
+    def tick():
+        done_n[0] += 1
+        if progress:
+            progress("update", done_n[0], total_need,
+                     _T("正在更新账号: %d/%d") % (done_n[0], total_need))
+
+    def record(acct, ok, err=""):
+        tick()
+        if ok:
+            summary["updated"] += 1
+        else:
+            summary["failed"].append({"id": acct.get("id"),
+                                      "name": acct.get("name", ""),
+                                      "error": err})
+
+    # 1) 优先批量接口
+    bulk_url = site + "/api/v1/admin/accounts/bulk-update"
+    bulk_supported = True
+    i = 0
+    while i < total_need and bulk_supported:
+        chunk = targets[i:i + 500]
+        i += 500
+        payload = {"account_ids": [c.get("id") for c in chunk],
+                   "credentials": {"model_mapping": desired}}
+        st, text, obj, auth_err = s2a_authed_request(cfg, bulk_url, "POST", payload,
+                                                     timeout=timeout)
+        if auth_err or st in (404, 405) or st != 200 or not isinstance(obj, dict) \
+                or obj.get("code") not in (0, None):
+            bulk_supported = False
+            i -= len(chunk)  # 这批交给回退逻辑
+            break
+        data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+        results = data.get("results") if isinstance(data.get("results"), list) else None
+        res_map = {}
+        if results is not None:
+            for r in results:
+                if isinstance(r, dict) and r.get("account_id") is not None:
+                    res_map[str(r.get("account_id"))] = r
+        ok_ids = set(str(x) for x in (data.get("success_ids") or [])
+                     if x is not None) if isinstance(data.get("success_ids"), list) else set()
+        bad_ids = set(str(x) for x in (data.get("failed_ids") or [])
+                      if x is not None) if isinstance(data.get("failed_ids"), list) else set()
+        for c in chunk:
+            cid = str(c.get("id"))
+            if cid in res_map:
+                record(c, bool(res_map[cid].get("success")),
+                       str(res_map[cid].get("error") or ""))
+            elif cid in ok_ids:
+                record(c, True)
+            elif cid in bad_ids:
+                record(c, False, _T("批量更新失败"))
+            else:
+                record(c, True)
+
+    # 2) 回退：逐账号 PUT
+    while i < total_need:
+        c = targets[i]
+        i += 1
+        ok, err = _s2a_update_one_account(cfg, site, c, desired, timeout=timeout)
+        record(c, ok, err)
+
+    return summary, ""
 
 
 # 内置默认提示词库：覆盖多种任务类型，模拟真实用户提问
@@ -3786,7 +4112,7 @@ class BenchApp(tk.Tk):
         tab1 = ttk.Frame(nb, padding=(12, 12, 12, 10))
         tab2 = ttk.Frame(nb, padding=(12, 12, 12, 10))
         nb.add(tab1, text=_T("方案"))
-        nb.add(tab2, text=_T("sub2api 白名单"))
+        nb.add(tab2, text=_T("sub2api"))
 
         def _only_digits(new):
             return new == "" or (str(new).isascii() and str(new).isdigit() and len(new) <= 4)
@@ -3841,6 +4167,7 @@ class BenchApp(tk.Tk):
         v_s2a_fail = tk.StringVar(value=str(s2a.get("fail_rounds") or S2A_DEFAULT_FAIL_ROUNDS))
         v_s2a_pct = tk.StringVar(value=str(s2a.get("max_remove_pct") or S2A_DEFAULT_MAX_REMOVE_PCT))
         v_s2a_auto = tk.BooleanVar(value=bool(s2a.get("auto_enable", True)))
+        v_acct_search = tk.StringVar(value=str(s2a.get("acct_search") or "nvapi"))
 
         tab2.columnconfigure(1, weight=1)
         ttk.Checkbutton(tab2, text=_T("启用联动（定时检测完成后更新 sub2api 白名单）"),
@@ -3849,19 +4176,65 @@ class BenchApp(tk.Tk):
         ttk.Label(tab2, text=_T("sub2api 地址:")).grid(row=1, column=0, sticky="w", pady=4)
         ttk.Entry(tab2, textvariable=v_s2a_base, width=46).grid(
             row=1, column=1, columnspan=2, sticky="we", padx=(8, 0), pady=4)
-        ttk.Label(tab2, text="Group ID:").grid(row=2, column=0, sticky="w", pady=4)
-        ttk.Entry(tab2, textvariable=v_s2a_group, width=10).grid(
-            row=2, column=1, sticky="w", padx=(8, 0), pady=4)
+        ttk.Label(tab2, text=_T("分组:")).grid(row=2, column=0, sticky="w", pady=4)
+        row_group = ttk.Frame(tab2)
+        row_group.grid(row=2, column=1, columnspan=2, sticky="we", padx=(8, 0), pady=4)
+        grp_line = ttk.Frame(row_group)
+        grp_line.pack(fill="x")
+        v_group_show = tk.StringVar(value="")
+        cbo_group = ttk.Combobox(grp_line, textvariable=v_group_show, width=34,
+                                 state="disabled")
+        cbo_group.pack(side="left")
+        btn_group_reload = ttk.Button(grp_line, text=_T("刷新分组"),
+                                      width=_btn_w(_T("刷新分组"), 8),
+                                      command=lambda: _load_groups())
+        btn_group_reload.pack(side="left", padx=(6, 0))
+        lbl_group_hint = ttk.Label(row_group,
+                                   text=_T("请先填写 sub2api 地址并完成登录后再选择分组"),
+                                   foreground="#666666", wraplength=470, justify="left")
+        lbl_group_hint.pack(anchor="w", pady=(2, 0))
+        _group_map = {}
+        _grp_gen = [0]
+
+        def _set_group_hint(text, color="#666666"):
+            try:
+                lbl_group_hint.configure(text=text, foreground=color)
+            except Exception:
+                pass
+
+        def _on_group_pick(event=None):
+            disp = v_group_show.get()
+            gid = _group_map.get(disp)
+            if gid is not None:
+                v_s2a_group.set(str(gid))
+                _set_group_hint(_T("已选择分组: %s（Group ID %s）") % (disp, gid))
+
+        cbo_group.bind("<<ComboboxSelected>>", _on_group_pick)
+
+        def _group_form_cfg():
+            return s2a_normalize_cfg({
+                "enabled": True,
+                "base": (v_s2a_base.get() or "").strip(),
+                "group": (v_s2a_group.get() or "").strip(),
+                "auth_mode": v_s2a_auth.get(),
+                "email": (v_s2a_email.get() or "").strip(),
+                "password": v_s2a_pwd.get() or "",
+                "token": (v_s2a_token.get() or "").strip(),
+                "fail_rounds": v_s2a_fail.get() or S2A_DEFAULT_FAIL_ROUNDS,
+                "max_remove_pct": v_s2a_pct.get() or S2A_DEFAULT_MAX_REMOVE_PCT,
+                "auto_enable": bool(v_s2a_auto.get()),
+                "acct_search": (v_acct_search.get() or "").strip() or "nvapi",
+            })
 
         ttk.Label(tab2, text=_T("认证方式:")).grid(row=3, column=0, sticky="w", pady=4)
         row_auth = ttk.Frame(tab2)
         row_auth.grid(row=3, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=4)
         ttk.Radiobutton(row_auth, text="Admin Token", value="token",
                         variable=v_s2a_auth,
-                        command=lambda: _sync_s2a_auth()).pack(side="left")
+                        command=lambda: (_sync_s2a_auth(), _load_groups())).pack(side="left")
         ttk.Radiobutton(row_auth, text=_T("账号密码自动登录（推荐，Token 过期自动重登）"),
                         value="password", variable=v_s2a_auth,
-                        command=lambda: _sync_s2a_auth()).pack(side="left", padx=(12, 0))
+                        command=lambda: (_sync_s2a_auth(), _load_groups())).pack(side="left", padx=(12, 0))
 
         ttk.Label(tab2, text="Admin Token:").grid(row=4, column=0, sticky="w", pady=4)
         e_s2a_tok = ttk.Entry(tab2, textvariable=v_s2a_token, width=46, show="●")
@@ -3920,6 +4293,217 @@ class BenchApp(tk.Tk):
                   foreground="#666666").grid(row=11, column=0, columnspan=3,
                                              sticky="w", pady=(6, 0))
 
+        # ---- 上游账号模型批量同步 ----
+        ttk.Separator(tab2, orient="horizontal").grid(
+            row=12, column=0, columnspan=3, sticky="we", pady=(10, 6))
+        ttk.Label(tab2, text=_T("账号关键词:")).grid(row=13, column=0, sticky="w", pady=4)
+        row_acct = ttk.Frame(tab2)
+        row_acct.grid(row=13, column=1, columnspan=2, sticky="we", padx=(8, 0), pady=4)
+        ttk.Entry(row_acct, textvariable=v_acct_search, width=18).pack(side="left")
+        ttk.Label(row_acct, text=_T("按账号名/备注模糊搜索（默认 nvapi）"),
+                  foreground="#666666").pack(side="left", padx=(10, 0))
+        row_sync_up = ttk.Frame(tab2)
+        row_sync_up.grid(row=14, column=0, columnspan=3, sticky="we", pady=(2, 0))
+        btn_sync_up = ttk.Button(row_sync_up, text=_T("同步上游模型"),
+                                 width=_btn_w(_T("同步上游模型"), 12),
+                                 command=lambda: _sync_account_models())
+        btn_sync_up.pack(side="left")
+        lbl_sync_state = ttk.Label(row_sync_up, text="", foreground="#666666",
+                                   wraplength=420, justify="left")
+        lbl_sync_state.pack(side="left", padx=(10, 0))
+        ttk.Label(tab2,
+                  text=_T("拉取当前方案上游的模型列表，批量写入匹配账号的 model_mapping（只更新有差异的账号）。"),
+                  foreground="#666666", wraplength=470, justify="left").grid(
+            row=15, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        _sync_gen = [0]
+
+        def _set_sync_state(text, color="#666666"):
+            try:
+                lbl_sync_state.configure(text=text, foreground=color)
+            except Exception:
+                pass
+
+        def _sync_account_models():
+            t_base = (v_s2a_base.get() or "").strip()
+            mode = v_s2a_auth.get()
+            if not t_base:
+                warn(_T("请先填写 sub2api 地址"))
+                return
+            if mode == "password":
+                if not (v_s2a_email.get() or "").strip() or not (v_s2a_pwd.get() or "").strip():
+                    warn(_T("请先完成登录（填写邮箱和密码）后再选择分组"))
+                    return
+            elif not (v_s2a_token.get() or "").strip():
+                warn(_T("请先完成登录（填写 Admin Token）后再选择分组"))
+                return
+            p_base = (v_base.get() or "").strip()
+            p_key = (v_key.get() or "").strip()
+            if not p_base or not p_key:
+                warn(_T("请先填写方案地址和 Key"))
+                return
+            if str(btn_sync_up.cget("state")) == "disabled":
+                return
+            cfg = _group_form_cfg()
+            search = (v_acct_search.get() or "").strip() or "nvapi"
+            _sync_gen[0] += 1
+            gen = _sync_gen[0]
+            btn_sync_up.configure(state="disabled")
+            _set_sync_state(_T("正在拉取上游模型列表..."))
+            box = {}
+
+            def report(stage, done, total, text):
+                box["state"] = text
+
+            def work():
+                try:
+                    base_norm = normalize_base(p_base, bool(v_v1.get()))
+                    models = fetch_models(base_norm, p_key,
+                                          (self.v_models_path.get() or "/models"),
+                                          timeout=30)
+                    if not models:
+                        box["err"] = _T("上游模型列表为空")
+                        return
+                    summary, err = s2a_sync_accounts_models(
+                        cfg, models, search=search, backup_dir=CONFIG_DIR,
+                        progress=report)
+                    if err:
+                        box["err"] = err
+                        return
+                    box["summary"] = summary
+                except Exception as e:
+                    box["err"] = str(e).strip() or type(e).__name__
+
+            def poll():
+                if gen != _sync_gen[0]:
+                    return
+                try:
+                    if not dlg.winfo_exists():
+                        return
+                except Exception:
+                    return
+                if "state" in box:
+                    _set_sync_state(box.pop("state"))
+                if "err" in box or "summary" in box:
+                    try:
+                        btn_sync_up.configure(state="normal")
+                    except Exception:
+                        pass
+                    if "err" in box:
+                        err = box["err"]
+                        _set_sync_state(_T("同步失败: %s") % _T(err), "#c0392b")
+                        self.log(_T("批量同步账号模型失败: %s") % _T(err))
+                    else:
+                        s = box["summary"]
+                        fail = len(s.get("failed") or [])
+                        msg = _T("同步完成: 上游 %d 个模型，账号 %d 个，需更新 %d 个，成功 %d 个，失败 %d 个") % (
+                            s.get("models", 0), s.get("accounts", 0), s.get("need", 0),
+                            s.get("updated", 0), fail)
+                        _set_sync_state(msg, ("#c0392b" if fail else "#2e7d32"))
+                        self.log(_T("批量同步账号模型: %s") % msg)
+                    return
+                try:
+                    dlg.after(150, poll)
+                except Exception:
+                    pass
+
+            threading.Thread(target=work, daemon=True, name="s2a-acct-sync").start()
+            poll()
+
+        def _load_groups():
+            base = (v_s2a_base.get() or "").strip()
+            mode = v_s2a_auth.get()
+            _grp_gen[0] += 1
+            gen = _grp_gen[0]
+            if not base:
+                _group_map.clear()
+                cbo_group.configure(values=[], state="disabled")
+                v_group_show.set("")
+                _set_group_hint(_T("请先填写 sub2api 地址并完成登录后再选择分组"))
+                return
+            if mode == "password":
+                if not (v_s2a_email.get() or "").strip() or not (v_s2a_pwd.get() or "").strip():
+                    _group_map.clear()
+                    cbo_group.configure(values=[], state="disabled")
+                    v_group_show.set("")
+                    _set_group_hint(_T("请先完成登录（填写邮箱和密码）后再选择分组"))
+                    return
+            elif not (v_s2a_token.get() or "").strip():
+                _group_map.clear()
+                cbo_group.configure(values=[], state="disabled")
+                v_group_show.set("")
+                _set_group_hint(_T("请先完成登录（填写 Admin Token）后再选择分组"))
+                return
+            cfg = _group_form_cfg()
+            cbo_group.configure(state="disabled")
+            _set_group_hint(_T("正在加载分组..."))
+            box = {}
+
+            def work():
+                box["r"] = s2a_list_groups(cfg)
+
+            def poll():
+                if gen != _grp_gen[0]:
+                    return
+                if "r" not in box:
+                    try:
+                        if dlg.winfo_exists():
+                            dlg.after(120, poll)
+                    except Exception:
+                        pass
+                    return
+                try:
+                    if not dlg.winfo_exists():
+                        return
+                except Exception:
+                    return
+                groups, err = box["r"]
+                if err:
+                    _group_map.clear()
+                    cbo_group.configure(values=[], state="disabled")
+                    v_group_show.set("")
+                    _set_group_hint(
+                        _T("加载分组失败: %s（可先点「测试登录」确认登录状态）") % err,
+                        "#c0392b")
+                    return
+                if not groups:
+                    _group_map.clear()
+                    cbo_group.configure(values=[], state="disabled")
+                    v_group_show.set("")
+                    _set_group_hint(_T("未获取到任何分组"))
+                    return
+                mapping = {}
+                names = []
+                for gid, gname in groups:
+                    disp = gname or (_T("分组 %s") % gid)
+                    if disp in mapping:
+                        disp = "%s (%s)" % (disp, gid)
+                    mapping[disp] = str(gid)
+                    names.append(disp)
+                _group_map.clear()
+                _group_map.update(mapping)
+                cbo_group.configure(values=names, state="readonly")
+                cur = (v_s2a_group.get() or "").strip()
+                picked = ""
+                for disp, gid in mapping.items():
+                    if gid == cur:
+                        picked = disp
+                        break
+                if picked:
+                    v_group_show.set(picked)
+                    _set_group_hint(_T("已选择分组: %s（Group ID %s）") % (picked, cur))
+                elif cur:
+                    v_group_show.set("")
+                    _set_group_hint(
+                        _T("当前配置的 Group ID %s 不在列表中，请重新选择") % cur,
+                        "#c0392b")
+                else:
+                    v_group_show.set("")
+                    _set_group_hint(_T("共 %d 个分组，请选择") % len(groups))
+
+            threading.Thread(target=work, daemon=True, name="s2a-groups").start()
+            poll()
+
         def _sync_s2a_auth():
             pw = (v_s2a_auth.get() == "password")
             st_tok = "disabled" if pw else "normal"
@@ -3963,6 +4547,7 @@ class BenchApp(tk.Tk):
                     else:
                         ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(exp))
                         role = (user or {}).get("role") or "admin"
+                        _load_groups()
                         warn(_T("登录成功，账号角色: %s\nToken 有效期至: %s") % (role, ts))
                 except Exception:
                     pass
@@ -3971,6 +4556,10 @@ class BenchApp(tk.Tk):
             poll()
 
         _sync_s2a_auth()
+        try:
+            dlg.after(200, _load_groups)
+        except Exception:
+            pass
 
         def warn(msg):
             _alert(dlg, _T("提示"), msg)
@@ -4005,6 +4594,9 @@ class BenchApp(tk.Tk):
                 if not s2a_base:
                     warn(_T("请填写 sub2api 地址"))
                     return
+                if not s2a_group:
+                    warn(_T("请先完成登录并选择分组"))
+                    return
                 if not (s2a_group.isascii() and s2a_group.isdigit() and int(s2a_group) > 0):
                     warn(_T("Group ID 必须是正整数"))
                     return
@@ -4035,7 +4627,8 @@ class BenchApp(tk.Tk):
                 "password": s2a_pwd,
                 "fail_rounds": int(fail_s) if fail_s.isascii() and fail_s.isdigit() else S2A_DEFAULT_FAIL_ROUNDS,
                 "max_remove_pct": int(pct_s) if pct_s.isascii() and pct_s.isdigit() else S2A_DEFAULT_MAX_REMOVE_PCT,
-                "auto_enable": bool(v_s2a_auto.get())})
+                "auto_enable": bool(v_s2a_auto.get()),
+                "acct_search": (v_acct_search.get() or "").strip() or "nvapi"})
             result["value"] = {"name": name, "base": base,
                                "key": (v_key.get() or "").strip(),
                                "auto_v1": bool(v_v1.get()),
