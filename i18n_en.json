@@ -370,7 +370,7 @@
   "自动检测: 已同步最新模型，开始检测": "Auto check: synced latest models, starting probe",
   "方案": "Profile",
   "sub2api 白名单": "sub2api Allowlist",
-  "启用联动（定时检测完成后更新 sub2api 白名单）": "Enable sync (update the sub2api allowlist after scheduled checks)",
+  "分组模型白名单：定时检测完成后自动更新": "Group model allowlist: auto-update after scheduled checks",
   "sub2api 地址:": "sub2api URL:",
   "连续失败轮数:": "Consecutive failed rounds:",
   "达到该轮数才移出白名单（默认 3）": "Only remove from the allowlist after this many failed rounds (default 3)",
@@ -443,5 +443,15 @@
   "正在更新账号: %d/%d": "Updating accounts: %d/%d",
   "批量更新失败": "Bulk update failed",
   "未找到匹配账号": "No matching accounts found",
-  "请先填写 sub2api 地址": "Please fill in the sub2api URL first"
+  "请先填写 sub2api 地址": "Please fill in the sub2api URL first",
+  "自动同步上游模型：定时检测完成后同步 /models": "Auto-sync upstream models: sync /models after scheduled checks",
+  "自动同步上游模型跳过: sub2api 配置不完整（需要地址和登录凭据）": "Auto model sync skipped: incomplete sub2api config (base URL and login credentials required)",
+  "自动同步上游模型跳过: 当前方案缺少模型地址或 Key": "Auto model sync skipped: current profile is missing model base URL or API key",
+  "自动同步上游模型跳过: 上一轮同步仍在进行": "Auto model sync skipped: previous sync is still running",
+  "自动同步上游模型启动失败: %s": "Failed to start auto model sync: %s",
+  "自动同步上游模型失败: %s": "Auto model sync failed: %s",
+  "自动同步上游模型完成: 上游 %d 个模型，账号 %d 个，需更新 %d 个，成功 %d 个，失败 %d 个": "Auto model sync finished: %d upstream models, %d accounts, %d to update, %d updated, %d failed",
+  "自动同步上游模型失败": "Auto model sync failed",
+  "自动同步上游模型": "Auto model sync",
+  "已更新 %d 个账号，失败 %d 个": "%d accounts updated, %d failed"
 }

@@ -1258,11 +1258,11 @@ S2A_DEFAULT_MAX_REMOVE_PCT = 50
 
 def s2a_default_cfg():
     """方案的 sub2api 白名单联动默认配置。"""
-    return {"enabled": False, "base": "", "group": "", "token": "",
-            "auth_mode": "token", "email": "", "password": "",
+    return {"enabled": False, "base": "", "group": "", "email": "", "password": "",
             "fail_rounds": S2A_DEFAULT_FAIL_ROUNDS,
             "max_remove_pct": S2A_DEFAULT_MAX_REMOVE_PCT,
-            "auto_enable": True, "acct_search": "nvapi"}
+            "auto_enable": True, "acct_search": "nvapi",
+            "auto_sync_models": False}
 
 
 def s2a_clean_token(raw):
@@ -1281,10 +1281,6 @@ def s2a_normalize_cfg(raw):
     out["enabled"] = bool(raw.get("enabled", False))
     out["base"] = str(raw.get("base") or "").strip()
     out["group"] = str(raw.get("group") or "").strip()
-    out["token"] = s2a_clean_token(raw.get("token"))
-    out["auth_mode"] = ("password"
-                        if str(raw.get("auth_mode") or "").strip().lower() == "password"
-                        else "token")
     out["email"] = str(raw.get("email") or "").strip()
     out["password"] = str(raw.get("password") or "").strip()
     try:
@@ -1299,17 +1295,16 @@ def s2a_normalize_cfg(raw):
     out["max_remove_pct"] = max(1, min(100, mp))
     out["auto_enable"] = bool(raw.get("auto_enable", True))
     out["acct_search"] = str(raw.get("acct_search") or "nvapi").strip() or "nvapi"
+    out["auto_sync_models"] = bool(raw.get("auto_sync_models", False))
     return out
 
 
 def s2a_cfg_ready(cfg):
-    """联动配置是否齐全（按认证方式分别校验）。"""
+    """联动配置是否齐全（需要地址、分组和账号密码）。"""
     if not cfg.get("base") or not cfg.get("group"):
         return False
-    if str(cfg.get("auth_mode") or "token").lower() == "password":
-        return bool(str(cfg.get("email") or "").strip()
-                    and str(cfg.get("password") or "").strip())
-    return bool(s2a_clean_token(cfg.get("token")))
+    return bool(str(cfg.get("email") or "").strip()
+                and str(cfg.get("password") or "").strip())
 
 
 def s2a_group_url(base, group_id):
@@ -1562,18 +1557,11 @@ def s2a_login(base, email, password, timeout=20):
 
 
 def s2a_acquire_token(cfg, force=False):
-    """取可用的 sub2api Token，返回 (token, error)。
+    """用账号密码取可用的 sub2api Token，返回 (token, error)。
 
-    - token 模式：直接用配置里的 Admin Token
-    - password 模式：进程内缓存登录得到的 Token，临近过期（默认提前 5 分钟）
-      或 force=True 时重新登录；登录失败但旧 Token 仍未过期则兜底沿用。
+    进程内缓存登录得到的 Token，临近过期（默认提前 5 分钟）或 force=True
+    时重新登录；登录失败但旧 Token 仍未过期则兜底沿用。
     """
-    mode = str(cfg.get("auth_mode") or "token").strip().lower()
-    if mode != "password":
-        tok = s2a_clean_token(cfg.get("token"))
-        if not tok:
-            return "", "未填写 sub2api Admin Token"
-        return tok, ""
     base = str(cfg.get("base") or "").strip()
     email = str(cfg.get("email") or "").strip()
     password = str(cfg.get("password") or "")
@@ -1602,7 +1590,7 @@ def s2a_authed_request(cfg, url, method="GET", payload=None, timeout=20):
     if not token:
         return 0, "", None, err
     status, text, obj = s2a_api_request(url, token, method, payload, timeout=timeout)
-    if status in (401, 403) and str(cfg.get("auth_mode") or "token").strip().lower() == "password":
+    if status in (401, 403):
         # Token 可能被服务端提前作废（改密/轮换密钥/登出），强制重登一次再重试
         token2, err2 = s2a_acquire_token(cfg, force=True)
         if not token2:
@@ -1638,12 +1626,8 @@ def s2a_list_groups(cfg, timeout=20):
     base = str(cfg.get("base") or "").strip()
     if not base:
         return [], "未填写 sub2api 地址"
-    mode = str(cfg.get("auth_mode") or "token").strip().lower()
-    if mode == "password":
-        if not cfg.get("email") or not cfg.get("password"):
-            return [], "请先填写邮箱和密码完成登录"
-    elif not cfg.get("token"):
-        return [], "请先填写 Admin Token 完成登录"
+    if not cfg.get("email") or not cfg.get("password"):
+        return [], "请先填写邮箱和密码完成登录"
     groups = []
     page = 1
     while page <= 20:
@@ -1717,12 +1701,8 @@ def s2a_fetch_accounts(cfg, search="nvapi", page_size=S2A_ACCOUNTS_PAGE_SIZE,
     base = str(cfg.get("base") or "").strip()
     if not base:
         return [], "未填写 sub2api 地址"
-    mode = str(cfg.get("auth_mode") or "token").strip().lower()
-    if mode == "password":
-        if not cfg.get("email") or not cfg.get("password"):
-            return [], "请先填写邮箱和密码完成登录"
-    elif not cfg.get("token"):
-        return [], "请先填写 Admin Token 完成登录"
+    if not cfg.get("email") or not cfg.get("password"):
+        return [], "请先填写邮箱和密码完成登录"
     by_id = {}
     page = 1
     pages = 1
@@ -3231,6 +3211,7 @@ class BenchApp(tk.Tk):
         self._auto_job = None            # after() 定时器句柄
         self._auto_probe_after_sync = False  # 自动检测等本轮同步完成后接着检测
         self._wl_busy = False                # sub2api 白名单联动是否正在写入
+        self._auto_sync_busy = False         # 定时检测后自动同步上游模型是否正在执行
 
         self.build_style()
         self.build_ui()
@@ -4159,26 +4140,27 @@ class BenchApp(tk.Tk):
         v_s2a_on = tk.BooleanVar(value=bool(s2a.get("enabled", False)))
         v_s2a_base = tk.StringVar(value=str(s2a.get("base") or ""))
         v_s2a_group = tk.StringVar(value=str(s2a.get("group") or ""))
-        v_s2a_token = tk.StringVar(value=str(s2a.get("token") or ""))
-        v_s2a_auth = tk.StringVar(
-            value=("password" if str(s2a.get("auth_mode") or "") == "password" else "token"))
         v_s2a_email = tk.StringVar(value=str(s2a.get("email") or ""))
         v_s2a_pwd = tk.StringVar(value=str(s2a.get("password") or ""))
         v_s2a_fail = tk.StringVar(value=str(s2a.get("fail_rounds") or S2A_DEFAULT_FAIL_ROUNDS))
         v_s2a_pct = tk.StringVar(value=str(s2a.get("max_remove_pct") or S2A_DEFAULT_MAX_REMOVE_PCT))
         v_s2a_auto = tk.BooleanVar(value=bool(s2a.get("auto_enable", True)))
+        v_s2a_auto_sync = tk.BooleanVar(value=bool(s2a.get("auto_sync_models", False)))
         v_acct_search = tk.StringVar(value=str(s2a.get("acct_search") or "nvapi"))
 
         tab2.columnconfigure(1, weight=1)
-        ttk.Checkbutton(tab2, text=_T("启用联动（定时检测完成后更新 sub2api 白名单）"),
+        ttk.Checkbutton(tab2, text=_T("分组模型白名单：定时检测完成后自动更新"),
                         variable=v_s2a_on).grid(row=0, column=0, columnspan=3,
-                                                sticky="w", pady=(0, 8))
-        ttk.Label(tab2, text=_T("sub2api 地址:")).grid(row=1, column=0, sticky="w", pady=4)
+                                                sticky="w", pady=(0, 4))
+        ttk.Checkbutton(tab2, text=_T("自动同步上游模型：定时检测完成后同步 /models"),
+                        variable=v_s2a_auto_sync).grid(row=1, column=0, columnspan=3,
+                                                       sticky="w", pady=(0, 8))
+        ttk.Label(tab2, text=_T("sub2api 地址:")).grid(row=2, column=0, sticky="w", pady=4)
         ttk.Entry(tab2, textvariable=v_s2a_base, width=46).grid(
-            row=1, column=1, columnspan=2, sticky="we", padx=(8, 0), pady=4)
-        ttk.Label(tab2, text=_T("分组:")).grid(row=2, column=0, sticky="w", pady=4)
+            row=2, column=1, columnspan=2, sticky="we", padx=(8, 0), pady=4)
+        ttk.Label(tab2, text=_T("分组:")).grid(row=3, column=0, sticky="w", pady=4)
         row_group = ttk.Frame(tab2)
-        row_group.grid(row=2, column=1, columnspan=2, sticky="we", padx=(8, 0), pady=4)
+        row_group.grid(row=3, column=1, columnspan=2, sticky="we", padx=(8, 0), pady=4)
         grp_line = ttk.Frame(row_group)
         grp_line.pack(fill="x")
         v_group_show = tk.StringVar(value="")
@@ -4216,94 +4198,72 @@ class BenchApp(tk.Tk):
                 "enabled": True,
                 "base": (v_s2a_base.get() or "").strip(),
                 "group": (v_s2a_group.get() or "").strip(),
-                "auth_mode": v_s2a_auth.get(),
                 "email": (v_s2a_email.get() or "").strip(),
                 "password": v_s2a_pwd.get() or "",
-                "token": (v_s2a_token.get() or "").strip(),
                 "fail_rounds": v_s2a_fail.get() or S2A_DEFAULT_FAIL_ROUNDS,
                 "max_remove_pct": v_s2a_pct.get() or S2A_DEFAULT_MAX_REMOVE_PCT,
                 "auto_enable": bool(v_s2a_auto.get()),
+                "auto_sync_models": bool(v_s2a_auto_sync.get()),
                 "acct_search": (v_acct_search.get() or "").strip() or "nvapi",
             })
 
-        ttk.Label(tab2, text=_T("认证方式:")).grid(row=3, column=0, sticky="w", pady=4)
-        row_auth = ttk.Frame(tab2)
-        row_auth.grid(row=3, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=4)
-        ttk.Radiobutton(row_auth, text="Admin Token", value="token",
-                        variable=v_s2a_auth,
-                        command=lambda: (_sync_s2a_auth(), _load_groups())).pack(side="left")
-        ttk.Radiobutton(row_auth, text=_T("账号密码自动登录（推荐，Token 过期自动重登）"),
-                        value="password", variable=v_s2a_auth,
-                        command=lambda: (_sync_s2a_auth(), _load_groups())).pack(side="left", padx=(12, 0))
-
-        ttk.Label(tab2, text="Admin Token:").grid(row=4, column=0, sticky="w", pady=4)
-        e_s2a_tok = ttk.Entry(tab2, textvariable=v_s2a_token, width=46, show="●")
-        e_s2a_tok.grid(row=4, column=1, sticky="we", padx=(8, 0), pady=4)
-
-        def toggle_s2a_tok():
-            e_s2a_tok.configure(show="" if e_s2a_tok.cget("show") else "●")
-
-        btn_s2a_tok_show = ttk.Button(tab2, text=_T("显示"), width=_btn_w(_T("显示"), 6),
-                                      command=toggle_s2a_tok)
-        btn_s2a_tok_show.grid(row=4, column=2, padx=(6, 0))
-
-        ttk.Label(tab2, text=_T("邮箱:")).grid(row=5, column=0, sticky="w", pady=4)
+        ttk.Label(tab2, text=_T("邮箱:")).grid(row=4, column=0, sticky="w", pady=4)
         e_s2a_email = ttk.Entry(tab2, textvariable=v_s2a_email, width=46)
-        e_s2a_email.grid(row=5, column=1, columnspan=2, sticky="we", padx=(8, 0), pady=4)
+        e_s2a_email.grid(row=4, column=1, columnspan=2, sticky="we", padx=(8, 0), pady=4)
 
-        ttk.Label(tab2, text=_T("密码:")).grid(row=6, column=0, sticky="w", pady=4)
+        ttk.Label(tab2, text=_T("密码:")).grid(row=5, column=0, sticky="w", pady=4)
         e_s2a_pwd = ttk.Entry(tab2, textvariable=v_s2a_pwd, width=46, show="●")
-        e_s2a_pwd.grid(row=6, column=1, sticky="we", padx=(8, 0), pady=4)
+        e_s2a_pwd.grid(row=5, column=1, sticky="we", padx=(8, 0), pady=4)
 
         def toggle_s2a_pwd():
             e_s2a_pwd.configure(show="" if e_s2a_pwd.cget("show") else "●")
 
         btn_s2a_pwd_show = ttk.Button(tab2, text=_T("显示"), width=_btn_w(_T("显示"), 6),
                                       command=toggle_s2a_pwd)
-        btn_s2a_pwd_show.grid(row=6, column=2, padx=(6, 0))
+        btn_s2a_pwd_show.grid(row=5, column=2, padx=(6, 0))
 
         row_test = ttk.Frame(tab2)
-        row_test.grid(row=7, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=(0, 4))
+        row_test.grid(row=6, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=(0, 4))
         btn_s2a_test = ttk.Button(row_test, text=_T("测试登录"),
                                   command=lambda: _test_s2a_login())
         btn_s2a_test.pack(side="left")
         ttk.Label(row_test, text=_T("密码保存在本机 config.json"),
                   foreground="#666666").pack(side="left", padx=(10, 0))
 
-        ttk.Label(tab2, text=_T("连续失败轮数:")).grid(row=8, column=0, sticky="w", pady=4)
+        ttk.Label(tab2, text=_T("连续失败轮数:")).grid(row=7, column=0, sticky="w", pady=4)
         row_fail = ttk.Frame(tab2)
-        row_fail.grid(row=8, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=4)
+        row_fail.grid(row=7, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=4)
         ttk.Entry(row_fail, textvariable=v_s2a_fail, width=6,
                   validate="key", validatecommand=vcmd).pack(side="left")
         ttk.Label(row_fail, text=_T("达到该轮数才移出白名单（默认 3）"),
                   foreground="#666666").pack(side="left", padx=(10, 0))
 
-        ttk.Label(tab2, text=_T("单轮最大移除比例(%):")).grid(row=9, column=0, sticky="w", pady=4)
+        ttk.Label(tab2, text=_T("单轮最大移除比例(%):")).grid(row=8, column=0, sticky="w", pady=4)
         row_pct = ttk.Frame(tab2)
-        row_pct.grid(row=9, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=4)
+        row_pct.grid(row=8, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=4)
         ttk.Entry(row_pct, textvariable=v_s2a_pct, width=6,
                   validate="key", validatecommand=vcmd).pack(side="left")
         ttk.Label(row_pct, text=_T("超过该比例则本轮不更新（默认 50）"),
                   foreground="#666666").pack(side="left", padx=(10, 0))
 
         ttk.Checkbutton(tab2, text=_T("自动开启 model_allowlist.enabled"),
-                        variable=v_s2a_auto).grid(row=10, column=0, columnspan=3,
+                        variable=v_s2a_auto).grid(row=9, column=0, columnspan=3,
                                                   sticky="w", pady=(6, 0))
         ttk.Label(tab2, text=_T("仅定时检测触发；手动「模型检测」不会更新。"),
-                  foreground="#666666").grid(row=11, column=0, columnspan=3,
+                  foreground="#666666").grid(row=10, column=0, columnspan=3,
                                              sticky="w", pady=(6, 0))
 
         # ---- 上游账号模型批量同步 ----
         ttk.Separator(tab2, orient="horizontal").grid(
-            row=12, column=0, columnspan=3, sticky="we", pady=(10, 6))
-        ttk.Label(tab2, text=_T("账号关键词:")).grid(row=13, column=0, sticky="w", pady=4)
+            row=11, column=0, columnspan=3, sticky="we", pady=(10, 6))
+        ttk.Label(tab2, text=_T("账号关键词:")).grid(row=12, column=0, sticky="w", pady=4)
         row_acct = ttk.Frame(tab2)
-        row_acct.grid(row=13, column=1, columnspan=2, sticky="we", padx=(8, 0), pady=4)
+        row_acct.grid(row=12, column=1, columnspan=2, sticky="we", padx=(8, 0), pady=4)
         ttk.Entry(row_acct, textvariable=v_acct_search, width=18).pack(side="left")
         ttk.Label(row_acct, text=_T("按账号名/备注模糊搜索（默认 nvapi）"),
                   foreground="#666666").pack(side="left", padx=(10, 0))
         row_sync_up = ttk.Frame(tab2)
-        row_sync_up.grid(row=14, column=0, columnspan=3, sticky="we", pady=(2, 0))
+        row_sync_up.grid(row=13, column=0, columnspan=3, sticky="we", pady=(2, 0))
         btn_sync_up = ttk.Button(row_sync_up, text=_T("同步上游模型"),
                                  width=_btn_w(_T("同步上游模型"), 12),
                                  command=lambda: _sync_account_models())
@@ -4314,7 +4274,7 @@ class BenchApp(tk.Tk):
         ttk.Label(tab2,
                   text=_T("拉取当前方案上游的模型列表，批量写入匹配账号的 model_mapping（只更新有差异的账号）。"),
                   foreground="#666666", wraplength=470, justify="left").grid(
-            row=15, column=0, columnspan=3, sticky="w", pady=(6, 0))
+            row=14, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         _sync_gen = [0]
 
@@ -4326,16 +4286,11 @@ class BenchApp(tk.Tk):
 
         def _sync_account_models():
             t_base = (v_s2a_base.get() or "").strip()
-            mode = v_s2a_auth.get()
             if not t_base:
                 warn(_T("请先填写 sub2api 地址"))
                 return
-            if mode == "password":
-                if not (v_s2a_email.get() or "").strip() or not (v_s2a_pwd.get() or "").strip():
-                    warn(_T("请先完成登录（填写邮箱和密码）后再选择分组"))
-                    return
-            elif not (v_s2a_token.get() or "").strip():
-                warn(_T("请先完成登录（填写 Admin Token）后再选择分组"))
+            if not (v_s2a_email.get() or "").strip() or not (v_s2a_pwd.get() or "").strip():
+                warn(_T("请先完成登录（填写邮箱和密码）后再选择分组"))
                 return
             p_base = (v_base.get() or "").strip()
             p_key = (v_key.get() or "").strip()
@@ -4412,7 +4367,6 @@ class BenchApp(tk.Tk):
 
         def _load_groups():
             base = (v_s2a_base.get() or "").strip()
-            mode = v_s2a_auth.get()
             _grp_gen[0] += 1
             gen = _grp_gen[0]
             if not base:
@@ -4421,18 +4375,11 @@ class BenchApp(tk.Tk):
                 v_group_show.set("")
                 _set_group_hint(_T("请先填写 sub2api 地址并完成登录后再选择分组"))
                 return
-            if mode == "password":
-                if not (v_s2a_email.get() or "").strip() or not (v_s2a_pwd.get() or "").strip():
-                    _group_map.clear()
-                    cbo_group.configure(values=[], state="disabled")
-                    v_group_show.set("")
-                    _set_group_hint(_T("请先完成登录（填写邮箱和密码）后再选择分组"))
-                    return
-            elif not (v_s2a_token.get() or "").strip():
+            if not (v_s2a_email.get() or "").strip() or not (v_s2a_pwd.get() or "").strip():
                 _group_map.clear()
                 cbo_group.configure(values=[], state="disabled")
                 v_group_show.set("")
-                _set_group_hint(_T("请先完成登录（填写 Admin Token）后再选择分组"))
+                _set_group_hint(_T("请先完成登录（填写邮箱和密码）后再选择分组"))
                 return
             cfg = _group_form_cfg()
             cbo_group.configure(state="disabled")
@@ -4504,17 +4451,6 @@ class BenchApp(tk.Tk):
             threading.Thread(target=work, daemon=True, name="s2a-groups").start()
             poll()
 
-        def _sync_s2a_auth():
-            pw = (v_s2a_auth.get() == "password")
-            st_tok = "disabled" if pw else "normal"
-            st_pw = "normal" if pw else "disabled"
-            e_s2a_tok.configure(state=st_tok)
-            btn_s2a_tok_show.configure(state=st_tok)
-            e_s2a_email.configure(state=st_pw)
-            e_s2a_pwd.configure(state=st_pw)
-            btn_s2a_pwd_show.configure(state=st_pw)
-            btn_s2a_test.configure(state=st_pw)
-
         def _test_s2a_login():
             t_base = (v_s2a_base.get() or "").strip()
             t_email = (v_s2a_email.get() or "").strip()
@@ -4540,8 +4476,7 @@ class BenchApp(tk.Tk):
                 try:
                     if not dlg.winfo_exists():
                         return
-                    btn_s2a_test.configure(
-                        state=("normal" if v_s2a_auth.get() == "password" else "disabled"))
+                    btn_s2a_test.configure(state="normal")
                     if err or not _tok:
                         warn(_T("登录失败: %s") % (err or _T("未知错误")))
                     else:
@@ -4555,7 +4490,6 @@ class BenchApp(tk.Tk):
             threading.Thread(target=work, daemon=True, name="s2a-login-test").start()
             poll()
 
-        _sync_s2a_auth()
         try:
             dlg.after(200, _load_groups)
         except Exception:
@@ -4582,36 +4516,32 @@ class BenchApp(tk.Tk):
                 warn(_T("自动检测间隔必须是正整数分钟，留空则不开启"))
                 return
             s2a_on = bool(v_s2a_on.get())
+            s2a_auto_sync = bool(v_s2a_auto_sync.get())
             s2a_base = (v_s2a_base.get() or "").strip()
             s2a_group = (v_s2a_group.get() or "").strip()
-            s2a_token = (v_s2a_token.get() or "").strip()
-            s2a_auth_mode = "password" if v_s2a_auth.get() == "password" else "token"
             s2a_email = (v_s2a_email.get() or "").strip()
             s2a_pwd = (v_s2a_pwd.get() or "").strip()
             fail_s = (v_s2a_fail.get() or "").strip()
             pct_s = (v_s2a_pct.get() or "").strip()
-            if s2a_on:
+            if s2a_on or s2a_auto_sync:
                 if not s2a_base:
                     warn(_T("请填写 sub2api 地址"))
                     return
+                if not s2a_email:
+                    warn(_T("请填写 sub2api 登录邮箱"))
+                    return
+                if "@" not in s2a_email:
+                    warn(_T("sub2api 登录邮箱格式不正确"))
+                    return
+                if not s2a_pwd:
+                    warn(_T("请填写 sub2api 登录密码"))
+                    return
+            if s2a_on:
                 if not s2a_group:
                     warn(_T("请先完成登录并选择分组"))
                     return
                 if not (s2a_group.isascii() and s2a_group.isdigit() and int(s2a_group) > 0):
                     warn(_T("Group ID 必须是正整数"))
-                    return
-                if s2a_auth_mode == "password":
-                    if not s2a_email:
-                        warn(_T("请填写 sub2api 登录邮箱"))
-                        return
-                    if "@" not in s2a_email:
-                        warn(_T("sub2api 登录邮箱格式不正确"))
-                        return
-                    if not s2a_pwd:
-                        warn(_T("请填写 sub2api 登录密码"))
-                        return
-                elif not s2a_token:
-                    warn(_T("请填写 sub2api Admin Token"))
                     return
                 if not (fail_s.isascii() and fail_s.isdigit() and 1 <= int(fail_s) <= 20):
                     warn(_T("连续失败轮数必须是 1~20 的整数"))
@@ -4621,13 +4551,12 @@ class BenchApp(tk.Tk):
                     return
             s2a_out = s2a_normalize_cfg({
                 "enabled": s2a_on, "base": s2a_base, "group": s2a_group,
-                "token": s2a_token,
-                "auth_mode": s2a_auth_mode,
                 "email": s2a_email,
                 "password": s2a_pwd,
                 "fail_rounds": int(fail_s) if fail_s.isascii() and fail_s.isdigit() else S2A_DEFAULT_FAIL_ROUNDS,
                 "max_remove_pct": int(pct_s) if pct_s.isascii() and pct_s.isdigit() else S2A_DEFAULT_MAX_REMOVE_PCT,
                 "auto_enable": bool(v_s2a_auto.get()),
+                "auto_sync_models": s2a_auto_sync,
                 "acct_search": (v_acct_search.get() or "").strip() or "nvapi"})
             result["value"] = {"name": name, "base": base,
                                "key": (v_key.get() or "").strip(),
@@ -5521,6 +5450,13 @@ class BenchApp(tk.Tk):
                         self.log(_T("sub2api 白名单更新启动失败: %s") % e)
                     except Exception:
                         pass
+                try:
+                    self._start_auto_sync_models()
+                except Exception as e:
+                    try:
+                        self.log(_T("自动同步上游模型启动失败: %s") % e)
+                    except Exception:
+                        pass
         elif kind == "probe_error":
             self._probe_checking = False
             msg = str(payload.get("error") or "").strip()
@@ -5703,6 +5639,94 @@ class BenchApp(tk.Tk):
                 err = str(payload.get("error") or "unknown error")
                 self.log(_T("sub2api 白名单更新失败: %s") % err)
                 self._notify_tray(_T("sub2api 白名单更新失败"), err)
+        except Exception:
+            pass
+
+    # ---------------- 定时检测后自动同步上游模型（/models -> 账号 model_mapping） ----------------
+    def _start_auto_sync_models(self):
+        """定时检测完成后，如勾选「自动同步上游模型」，后台线程执行与手动按钮等价的同步。"""
+        prof = self._s2a_active_profile()
+        if prof is None:
+            return
+        cfg = s2a_normalize_cfg(prof.get("s2a"))
+        if not cfg.get("auto_sync_models"):
+            return
+        base = str(cfg.get("base") or "").strip()
+        has_auth = bool(str(cfg.get("email") or "").strip()
+                        and str(cfg.get("password") or "").strip())
+        if not base or not has_auth:
+            try:
+                self.log(_T("自动同步上游模型跳过: sub2api 配置不完整（需要地址和登录凭据）"))
+            except Exception:
+                pass
+            return
+        p_base = str(prof.get("base") or "").strip()
+        p_key = str(prof.get("key") or "").strip()
+        if not p_base or not p_key:
+            try:
+                self.log(_T("自动同步上游模型跳过: 当前方案缺少模型地址或 Key"))
+            except Exception:
+                pass
+            return
+        if getattr(self, "_auto_sync_busy", False):
+            try:
+                self.log(_T("自动同步上游模型跳过: 上一轮同步仍在进行"))
+            except Exception:
+                pass
+            return
+        self._auto_sync_busy = True
+        prof_name = str(prof.get("name") or "")
+        search = str(cfg.get("acct_search") or "nvapi").strip() or "nvapi"
+        auto_v1 = bool(prof.get("auto_v1", True))
+
+        def work():
+            try:
+                base_norm = normalize_base(p_base, auto_v1)
+                models = fetch_models(base_norm, p_key, "/models", timeout=30)
+                if not models:
+                    out = {"error": _T("上游模型列表为空")}
+                else:
+                    summary, err = s2a_sync_accounts_models(
+                        cfg, models, search=search, backup_dir=CONFIG_DIR)
+                    out = {"error": err} if err else {"summary": summary}
+            except Exception as e:
+                out = {"error": (str(e).strip() or type(e).__name__)}
+            out["profile"] = prof_name
+            try:
+                self._q.put(("auto_sync_models", out))
+            except Exception:
+                pass
+
+        try:
+            threading.Thread(target=work, daemon=True, name="s2a-auto-sync").start()
+        except Exception as e:
+            self._auto_sync_busy = False
+            try:
+                self.log(_T("自动同步上游模型启动失败: %s") % e)
+            except Exception:
+                pass
+
+    def _handle_auto_sync_msg(self, payload):
+        """主线程处理自动同步上游模型结果：写日志 + 托盘提示。"""
+        self._auto_sync_busy = False
+        if not isinstance(payload, dict):
+            return
+        try:
+            if payload.get("error"):
+                err = str(payload.get("error") or "").strip() or "unknown error"
+                self.log(_T("自动同步上游模型失败: %s") % err)
+                self._notify_tray(_T("自动同步上游模型失败"), err)
+                return
+            s = payload.get("summary") or {}
+            fail = len(s.get("failed") or [])
+            msg = _T("自动同步上游模型完成: 上游 %d 个模型，账号 %d 个，需更新 %d 个，成功 %d 个，失败 %d 个") % (
+                int(s.get("models") or 0), int(s.get("accounts") or 0),
+                int(s.get("need") or 0), int(s.get("updated") or 0), fail)
+            self.log(msg)
+            if int(s.get("need") or 0) or fail:
+                self._notify_tray(
+                    _T("自动同步上游模型"),
+                    _T("已更新 %d 个账号，失败 %d 个") % (int(s.get("updated") or 0), fail))
         except Exception:
             pass
 
@@ -7271,6 +7295,10 @@ class BenchApp(tk.Tk):
         # sub2api 白名单联动结果（后台线程），不走 run_id 过滤
         if kind == "whitelist":
             self._handle_whitelist_msg(msg[1] if len(msg) > 1 else None)
+            return
+        # 定时检测后自动同步上游模型结果（后台线程），不走 run_id 过滤
+        if kind == "auto_sync_models":
+            self._handle_auto_sync_msg(msg[1] if len(msg) > 1 else None)
             return
         # 模型检测消息（后台线程 put 进来的进度/结果），不走 run_id 过滤
         if kind in ("probe_progress", "probe_done", "probe_error"):
