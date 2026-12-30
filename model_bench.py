@@ -216,7 +216,16 @@ def _dialog(parent, title, message, buttons, default=None, escape=None):
     dlg.withdraw()
     dlg.title(title)
     dlg.resizable(False, False)
+    # 父窗口可见时才设为 transient；父窗口隐藏到托盘或最小化时，
+    # transient 弹窗会跟着藏起来（用户看不到，却仍在 grab/等待），
+    # 这里退化成独立窗口居中弹出，至少保证用户能看到。
+    root_shown = False
     if root is not None:
+        try:
+            root_shown = bool(root.winfo_viewable()) and root.state() in ("normal", "zoomed")
+        except Exception:
+            root_shown = False
+    if root is not None and root_shown:
         try:
             dlg.transient(root)
         except Exception:
@@ -254,7 +263,7 @@ def _dialog(parent, title, message, buttons, default=None, escape=None):
     dlg.update_idletasks()
     w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
     try:
-        if root is not None and root.winfo_viewable():
+        if root is not None and root_shown:
             rx, ry = root.winfo_rootx(), root.winfo_rooty()
             rw, rh = root.winfo_width(), root.winfo_height()
             x = rx + max(0, (rw - w) // 2)
@@ -4083,6 +4092,45 @@ class BenchApp(tk.Tk):
         except Exception:
             pass
 
+    # ---------------- 后台提醒（窗口隐藏时防弹框卡死） ----------------
+    def _window_shown(self):
+        """主窗口当前是否真正显示在桌面（未隐藏到托盘、未最小化）。"""
+        try:
+            return bool(self.winfo_viewable()) and self.state() in ("normal", "zoomed")
+        except Exception:
+            return False
+
+    def _notify_tray(self, title, text):
+        """发系统托盘气泡提示；没有托盘时静默返回 False。"""
+        try:
+            tray = getattr(self, "_tray", None)
+            if tray is not None and tray.alive:
+                return bool(tray.notify(str(title), str(text)))
+        except Exception:
+            pass
+        return False
+
+    def _alert_or_notify(self, title, message):
+        """后台消息要提醒用户时用这个入口。
+
+        窗口可见：正常弹模态提示框。
+        窗口隐藏到托盘 / 最小化：绝不能弹模态框——Toplevel 会跟着父窗口一起
+        不可见，却仍然 grab 输入并卡在 wait_window 里，用户既看不到弹窗，
+        也点不开主界面。此时改为写日志 + 托盘气泡 + 更新状态栏。
+        """
+        if self._window_shown():
+            _alert(self, title, message)
+            return
+        try:
+            self.log("%s: %s" % (_T(title), str(message)))
+        except Exception:
+            pass
+        try:
+            self.lbl_status.configure(text=_T(title))
+        except Exception:
+            pass
+        self._notify_tray(_T(title), message)
+
     def base_url(self):
         return normalize_base(self.v_base.get(), self.v_auto_v1.get())
 
@@ -5704,6 +5752,21 @@ class BenchApp(tk.Tk):
             _alert(self, _T("导出失败"), str(e))
 
     # ---------------- 队列 ----------------
+    def _schedule_drain(self, delay):
+        """安排下一次队列泵；同一时刻只保留一个定时器，避免重复调度。"""
+        try:
+            job = getattr(self, "_drain_job", None)
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+                self._drain_job = None
+            if self.winfo_exists():
+                self._drain_job = self.after(delay, self._drain_queue)
+        except Exception:
+            self._drain_job = None
+
     def _drain_queue(self):
         """队列泵。
 
@@ -5712,8 +5775,18 @@ class BenchApp(tk.Tk):
         1) 一次 pump 批量收集记录，最后一次性插入 Treeview
         2) 进度条/状态栏节流，最多每 200ms 更新一次
         """
+        self._drain_job = None
         if not self.winfo_exists():
             return
+        if getattr(self, "_drain_busy", False):
+            # 上一次泵还卡在模态对话框的嵌套事件循环里：
+            # 只补排下一次，不重入处理队列（避免重复插入记录）
+            self._schedule_drain(100)
+            return
+        self._drain_busy = True
+        # 先排一个兜底定时器：即使下面某条消息触发模态框、
+        # 把本次调用卡在 wait_window 里，下一次泵也依然存在
+        self._schedule_drain(100)
         try:
             last_ui = 0.0
             now = time.time()
@@ -5791,16 +5864,15 @@ class BenchApp(tk.Tk):
             if used:
                 self._update_progress(None, None)
         finally:
+            self._drain_busy = False
             # 无论是否出错都必须重新调度，否则队列泵会死掉
             try:
-                if self.winfo_exists():
-                    # 有数据就快速轮询（16ms），保证结果实时出现；
-                    # 空闲时放慢到 100ms，别白占 CPU。
-                    qsz = self._q.qsize()
-                    delay = 16 if qsz else 100
-                    self.after(delay, self._drain_queue)
+                # 有数据就快速轮询（16ms），保证结果实时出现；
+                # 空闲时放慢到 100ms，别白占 CPU。
+                qsz = self._q.qsize()
+                self._schedule_drain(16 if qsz else 100)
             except Exception:
-                pass
+                self._schedule_drain(100)
 
     def _insert_row(self, rec):
         """插入一行到明细表格（实时刷新用）。
@@ -5891,13 +5963,17 @@ class BenchApp(tk.Tk):
                 self.btn_sync.configure(state="normal")
                 # 错误文案已经分类过了（服务端说错 vs 压根没连上），
                 # 这里原样显示，不再包一层没信息量的提示
-                _alert(self, _T("同步失败"), str(extra))
                 if want_probe:
+                    # 自动检测在后台跑：失败只记日志 + 托盘气泡，不弹模态框
                     try:
                         self.log(_T("自动检测跳过: 同步模型失败"))
                     except Exception:
                         pass
+                    self._notify_tray(_T("同步失败"), str(extra))
                     self._schedule_auto_probe()
+                else:
+                    # 隐藏到托盘 / 最小化时不能弹模态框，否则弹窗不可见却抢住输入
+                    self._alert_or_notify(_T("同步失败"), str(extra))
             else:
                 # 同步结果覆盖旧的模型列表；保留仍然存在的勾选项
                 old_checked = set(self.checked)
@@ -5951,7 +6027,7 @@ class BenchApp(tk.Tk):
             self.btn_stop.configure(state="disabled")
             self.btn_sync.configure(state="normal")
             self.lbl_status.configure(text=_T("压测进程出错"))
-            _alert(self, _T("压测出错"), str(payload))
+            self._alert_or_notify(_T("压测出错"), str(payload))
             self.log(_T("压测进程出错: %s") % payload)
             self._cleanup_proc()
 
