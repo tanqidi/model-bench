@@ -9,6 +9,7 @@ import re
 import sys
 import csv
 import json
+import base64
 import time
 import threading
 import queue
@@ -1240,6 +1241,374 @@ def probe_models(base_url, api_key, models, chat_path="/chat/completions",
                 except Exception:
                     pass
     return out
+
+
+
+# --------------------------------------------------------------------------- #
+# sub2api 分组白名单联动（定时检测完成后的增强功能）
+#
+# 定时检测跑完一轮后，若当前方案配置并启用了 sub2api 联动，就把「实测可用」
+# 的模型集合写回 sub2api 分组的 model_allowlist.models，让网关只对外暴露可用
+# 模型。为防上游抖动误删：连续失败达到 fail_rounds 轮才移出白名单；单轮预计
+# 移除比例超过 max_remove_pct 时熔断，本轮不更新。
+# --------------------------------------------------------------------------- #
+S2A_DEFAULT_FAIL_ROUNDS = 3
+S2A_DEFAULT_MAX_REMOVE_PCT = 50
+
+
+def s2a_default_cfg():
+    """方案的 sub2api 白名单联动默认配置。"""
+    return {"enabled": False, "base": "", "group": "", "token": "",
+            "auth_mode": "token", "email": "", "password": "",
+            "fail_rounds": S2A_DEFAULT_FAIL_ROUNDS,
+            "max_remove_pct": S2A_DEFAULT_MAX_REMOVE_PCT,
+            "auto_enable": True}
+
+
+def s2a_clean_token(raw):
+    """去掉用户误粘贴的 Bearer 前缀：http_request 会统一补 "Bearer "。"""
+    t = str(raw or "").strip()
+    while t[:7].lower() == "bearer ":
+        t = t[7:].strip()
+    return t
+
+
+def s2a_normalize_cfg(raw):
+    """把任意来源的联动配置规整成固定字段并做范围钳制。"""
+    out = s2a_default_cfg()
+    if not isinstance(raw, dict):
+        return out
+    out["enabled"] = bool(raw.get("enabled", False))
+    out["base"] = str(raw.get("base") or "").strip()
+    out["group"] = str(raw.get("group") or "").strip()
+    out["token"] = s2a_clean_token(raw.get("token"))
+    out["auth_mode"] = ("password"
+                        if str(raw.get("auth_mode") or "").strip().lower() == "password"
+                        else "token")
+    out["email"] = str(raw.get("email") or "").strip()
+    out["password"] = str(raw.get("password") or "").strip()
+    try:
+        fr = int(raw.get("fail_rounds") or S2A_DEFAULT_FAIL_ROUNDS)
+    except Exception:
+        fr = S2A_DEFAULT_FAIL_ROUNDS
+    out["fail_rounds"] = max(1, min(20, fr))
+    try:
+        mp = int(raw.get("max_remove_pct") or S2A_DEFAULT_MAX_REMOVE_PCT)
+    except Exception:
+        mp = S2A_DEFAULT_MAX_REMOVE_PCT
+    out["max_remove_pct"] = max(1, min(100, mp))
+    out["auto_enable"] = bool(raw.get("auto_enable", True))
+    return out
+
+
+def s2a_cfg_ready(cfg):
+    """联动配置是否齐全（按认证方式分别校验）。"""
+    if not cfg.get("base") or not cfg.get("group"):
+        return False
+    if str(cfg.get("auth_mode") or "token").lower() == "password":
+        return bool(str(cfg.get("email") or "").strip()
+                    and str(cfg.get("password") or "").strip())
+    return bool(s2a_clean_token(cfg.get("token")))
+
+
+def s2a_group_url(base, group_id):
+    """把用户填写的 sub2api 地址规整成分组详情 URL。
+
+    允许只填站点根地址（https://host），也允许误粘贴带路径的地址
+    （https://host/api/v1/...）：统一截到 /api/v1 之前再拼 /admin/groups/<id>。
+    """
+    base = str(base or "").strip().rstrip("/")
+    if not base:
+        return ""
+    if "://" not in base:
+        base = "https://" + base
+    low = base.lower()
+    idx = low.find("/api/v1")
+    if idx >= 0:
+        base = base[:idx]
+    gid = str(group_id or "").strip()
+    return "%s/api/v1/admin/groups/%s" % (base.rstrip("/"), gid)
+
+
+def s2a_compute_round(results, model_order, current_models, fail_streak, fail_rounds):
+    """根据一轮探测结果计算目标白名单（纯函数，不碰网络/界面）。
+
+    - 成功：立即可用，失败计数清零；不在白名单则加入
+    - 失败：失败计数 +1；仍在白名单里的模型在达到 fail_rounds 前继续保留（防抖动）
+    - 白名单里有、但本轮探测结果里没有的模型：视为已从上游同步列表消失，不再保留
+
+    返回 (desired_list, new_streak, added, removed)。
+    """
+    results = results if isinstance(results, dict) else {}
+    order = []
+    seen = set()
+    for m in list(model_order or []) + list(results.keys()):
+        m = str(m)
+        if m and m not in seen:
+            seen.add(m)
+            order.append(m)
+    cur = []
+    cur_seen = set()
+    for m in current_models or []:
+        m = str(m).strip()
+        if m and m not in cur_seen:
+            cur_seen.add(m)
+            cur.append(m)
+    cur_set = set(cur)
+    try:
+        fr = max(1, int(fail_rounds))
+    except Exception:
+        fr = S2A_DEFAULT_FAIL_ROUNDS
+    streak = {}
+    for k, v in (fail_streak or {}).items():
+        try:
+            n = int(v)
+        except Exception:
+            n = 0
+        if n > 0:
+            streak[str(k)] = n
+    ok_set = set()
+    covered = set()
+    for m in order:
+        r = results.get(m)
+        if not isinstance(r, dict):
+            continue
+        covered.add(m)
+        if r.get("status") == "ok":
+            ok_set.add(m)
+            streak.pop(m, None)
+        else:
+            streak[m] = streak.get(m, 0) + 1
+    # 状态文件只保留本轮探测覆盖到的模型，避免历史模型越攒越多
+    streak = {m: n for m, n in streak.items() if m in covered and n > 0}
+    desired = []
+    desired_seen = set()
+    # 1) 原白名单顺序：可用的保留；失败但未到阈值的在宽限期内继续保留
+    for m in cur:
+        r = results.get(m)
+        if isinstance(r, dict):
+            if r.get("status") == "ok":
+                keep = True
+            else:
+                keep = streak.get(m, 0) < fr
+        else:
+            keep = False
+        if keep and m not in desired_seen:
+            desired.append(m)
+            desired_seen.add(m)
+    # 2) 新可用的模型按同步列表顺序追加
+    for m in order:
+        if m in ok_set and m not in desired_seen:
+            desired.append(m)
+            desired_seen.add(m)
+    added = [m for m in desired if m not in cur_set]
+    removed = [m for m in cur if m not in desired_seen]
+    return desired, streak, added, removed
+
+
+def s2a_state_path():
+    try:
+        d = CONFIG_DIR
+    except Exception:
+        d = ""
+    return os.path.join(d, "whitelist_state.json")
+
+
+def s2a_load_state():
+    """读取白名单联动状态（各方案的连续失败计数、最近写入记录）。"""
+    try:
+        path = s2a_state_path()
+        if not os.path.exists(path):
+            return {"profiles": {}}
+        with open(path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        profs = data.get("profiles") if isinstance(data, dict) else None
+        return {"profiles": profs if isinstance(profs, dict) else {}}
+    except Exception:
+        return {"profiles": {}}
+
+
+def s2a_save_state(state):
+    """原子写入 whitelist_state.json。"""
+    try:
+        d = CONFIG_DIR
+        if d and not os.path.isdir(d):
+            os.makedirs(d, exist_ok=True)
+        path = s2a_state_path()
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
+
+
+def s2a_api_request(url, token, method="GET", payload=None, timeout=20):
+    """调用 sub2api 管理接口，返回 (status, text, parsed_json_or_None)。
+
+    只带 Authorization + 必需的最小请求头，不依赖浏览器 Cookie。
+    """
+    hdrs = {"Accept": "application/json, text/plain, */*",
+            "X-Admin-UI-Request": "1"}
+    token = s2a_clean_token(token)
+    status, raw, _ = http_request(url, token, method, payload,
+                                  timeout=timeout, headers=hdrs)
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("utf-8", "replace")
+    else:
+        text = str(raw or "")
+    try:
+        obj = json.loads(text)
+    except Exception:
+        obj = None
+    return status, text, obj
+
+
+def s2a_err_text(status, text, obj=None):
+    """把 sub2api 错误整理成一行可读提示。"""
+    msg = ""
+    if isinstance(obj, dict):
+        msg = str(obj.get("message") or obj.get("error") or "").strip()
+    if not msg:
+        msg = (text or "").strip()[:200]
+    if status and status != 200:
+        return ("HTTP %s: %s" % (status, msg)) if msg else ("HTTP %s" % status)
+    return msg or "unknown error"
+
+
+# ---------- sub2api 账号密码登录 / Token 自动续期 ----------
+S2A_TOKEN_RENEW_MARGIN = 300  # 到期前 5 分钟就重新登录
+_s2a_tok_lock = threading.Lock()
+_s2a_tok_cache = {}            # (base, email, hash(password)) -> {token, expires_at}
+
+
+def s2a_login_url(base):
+    """由站点地址拼出登录接口地址（容错带路径/缺协议的写法）。"""
+    base = str(base or "").strip().rstrip("/")
+    if not base:
+        return ""
+    if "://" not in base:
+        base = "https://" + base
+    low = base.lower()
+    idx = low.find("/api/v1")
+    if idx >= 0:
+        base = base[:idx]
+    return base.rstrip("/") + "/api/v1/auth/login"
+
+
+def s2a_jwt_exp(token):
+    """从 JWT 的 payload 里取 exp（秒），解析不了返回 0。"""
+    try:
+        parts = str(token or "").split(".")
+        if len(parts) < 2:
+            return 0.0
+        seg = parts[1] + "=" * (-len(parts[1]) % 4)
+        obj = json.loads(base64.urlsafe_b64decode(seg.encode("ascii")).decode("utf-8"))
+        return float(obj.get("exp") or 0)
+    except Exception:
+        return 0.0
+
+
+def s2a_login(base, email, password, timeout=20):
+    """用邮箱+密码登录 sub2api，返回 (access_token, expires_at, user, error)。"""
+    url = s2a_login_url(base)
+    if not url:
+        return "", 0.0, None, "未填写 sub2api 地址"
+    payload = {"email": str(email or "").strip(),
+               "password": str(password or "")}
+    try:
+        status, raw, _ = http_request(
+            url, "", "POST", payload, timeout=timeout,
+            headers={"Accept": "application/json, text/plain, */*",
+                     "X-Admin-UI-Request": "1"})
+    except Exception as e:
+        return "", 0.0, None, (str(e).strip() or type(e).__name__)
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("utf-8", "replace")
+    else:
+        text = str(raw or "")
+    try:
+        obj = json.loads(text)
+    except Exception:
+        obj = None
+    msg = ""
+    if isinstance(obj, dict):
+        msg = str(obj.get("message") or obj.get("error") or "").strip()
+    if status != 200 or not isinstance(obj, dict) or obj.get("code") not in (0, None):
+        if not msg:
+            msg = text.strip()[:200] or ("HTTP %s" % status)
+        return "", 0.0, None, msg
+    data = obj.get("data") if isinstance(obj.get("data"), dict) else obj
+    token = s2a_clean_token(data.get("access_token") or data.get("token") or "")
+    user = data.get("user") if isinstance(data.get("user"), dict) else None
+    if not token:
+        return "", 0.0, user, "登录响应里没有 access_token"
+    if user is not None:
+        role = str(user.get("role") or "").strip().lower()
+        if role and role != "admin":
+            return "", 0.0, user, "该账号不是管理员（role=%s），无法调用管理接口" % role
+    now = time.time()
+    exp = s2a_jwt_exp(token)
+    if exp <= now:
+        try:
+            exp = now + float(data.get("expires_in") or 0)
+        except Exception:
+            exp = 0.0
+    if exp <= now:
+        exp = now + 3600
+    return token, exp, user, ""
+
+
+def s2a_acquire_token(cfg, force=False):
+    """取可用的 sub2api Token，返回 (token, error)。
+
+    - token 模式：直接用配置里的 Admin Token
+    - password 模式：进程内缓存登录得到的 Token，临近过期（默认提前 5 分钟）
+      或 force=True 时重新登录；登录失败但旧 Token 仍未过期则兜底沿用。
+    """
+    mode = str(cfg.get("auth_mode") or "token").strip().lower()
+    if mode != "password":
+        tok = s2a_clean_token(cfg.get("token"))
+        if not tok:
+            return "", "未填写 sub2api Admin Token"
+        return tok, ""
+    base = str(cfg.get("base") or "").strip()
+    email = str(cfg.get("email") or "").strip()
+    password = str(cfg.get("password") or "")
+    if not base or not email or not password:
+        return "", "sub2api 账号密码登录信息不完整（需要地址、邮箱、密码）"
+    key = (base, email, hash(password))
+    now = time.time()
+    with _s2a_tok_lock:
+        ent = _s2a_tok_cache.get(key) or {}
+        tok0 = ent.get("token") or ""
+        exp0 = float(ent.get("expires_at") or 0)
+        if (not force) and tok0 and (exp0 - S2A_TOKEN_RENEW_MARGIN) > now:
+            return tok0, ""
+        token, exp, _user, err = s2a_login(base, email, password)
+        if token:
+            _s2a_tok_cache[key] = {"token": token, "expires_at": exp}
+            return token, ""
+        if (not force) and tok0 and exp0 > now:
+            return tok0, ""
+        return "", (err or "sub2api 登录失败")
+
+
+def s2a_authed_request(cfg, url, method="GET", payload=None, timeout=20):
+    """带自动登录/续期的管理接口请求，返回 (status, text, obj, auth_error)。"""
+    token, err = s2a_acquire_token(cfg)
+    if not token:
+        return 0, "", None, err
+    status, text, obj = s2a_api_request(url, token, method, payload, timeout=timeout)
+    if status in (401, 403) and str(cfg.get("auth_mode") or "token").strip().lower() == "password":
+        # Token 可能被服务端提前作废（改密/轮换密钥/登出），强制重登一次再重试
+        token2, err2 = s2a_acquire_token(cfg, force=True)
+        if not token2:
+            return status, text, obj, err2
+        if token2 != token:
+            status, text, obj = s2a_api_request(url, token2, method, payload, timeout=timeout)
+    return status, text, obj, ""
 
 
 # 内置默认提示词库：覆盖多种任务类型，模拟真实用户提问
@@ -2535,6 +2904,7 @@ class BenchApp(tk.Tk):
         self.auto_interval = 0           # 模型自动检测间隔（分钟，0=关闭）
         self._auto_job = None            # after() 定时器句柄
         self._auto_probe_after_sync = False  # 自动检测等本轮同步完成后接着检测
+        self._wl_busy = False                # sub2api 白名单联动是否正在写入
 
         self.build_style()
         self.build_ui()
@@ -3299,7 +3669,8 @@ class BenchApp(tk.Tk):
                         "base": str(p.get("base") or ""),
                         "key": str(p.get("key") or ""),
                         "auto_v1": bool(p.get("auto_v1", True)),
-                        "interval": self._parse_interval(p.get("interval", 0))})
+                        "interval": self._parse_interval(p.get("interval", 0)),
+                        "s2a": s2a_normalize_cfg(p.get("s2a"))})
         return out
 
     def _center_modal(self, dlg, w=None, h=None):
@@ -3396,8 +3767,9 @@ class BenchApp(tk.Tk):
         return result["value"]
 
     def _profile_form(self, title, profile):
-        """编辑方案表单。确定返回 {name, base, key, auto_v1}，取消返回 None。"""
+        """编辑方案表单（Tab1 方案 / Tab2 sub2api 白名单）。确定返回方案 dict，取消返回 None。"""
         p = profile or {}
+        s2a = s2a_normalize_cfg(p.get("s2a"))
         dlg = tk.Toplevel(self)
         dlg.withdraw()
         dlg.title(title)
@@ -3407,9 +3779,21 @@ class BenchApp(tk.Tk):
         except Exception:
             pass
         result = {"value": None}
-        body = ttk.Frame(dlg, padding=(18, 16, 18, 14))
+        body = ttk.Frame(dlg, padding=(14, 12, 14, 12))
         body.pack(fill="both", expand=True)
+        nb = ttk.Notebook(body)
+        nb.pack(fill="both", expand=True)
+        tab1 = ttk.Frame(nb, padding=(12, 12, 12, 10))
+        tab2 = ttk.Frame(nb, padding=(12, 12, 12, 10))
+        nb.add(tab1, text=_T("方案"))
+        nb.add(tab2, text=_T("sub2api 白名单"))
 
+        def _only_digits(new):
+            return new == "" or (str(new).isascii() and str(new).isdigit() and len(new) <= 4)
+
+        vcmd = (dlg.register(_only_digits), "%P")
+
+        # ---------------- Tab1：方案 ----------------
         v_name = tk.StringVar(value=str(p.get("name") or ""))
         v_base = tk.StringVar(value=str(p.get("base") or ""))
         v_key = tk.StringVar(value=str(p.get("key") or ""))
@@ -3417,8 +3801,9 @@ class BenchApp(tk.Tk):
         _iv = self._parse_interval(p.get("interval", 0))
         v_int = tk.StringVar(value=(str(_iv) if _iv > 0 else ""))
 
-        form = ttk.Frame(body)
+        form = ttk.Frame(tab1)
         form.pack(fill="x")
+        form.columnconfigure(1, weight=1)
         ttk.Label(form, text=_T("名称:")).grid(row=0, column=0, sticky="w", pady=4)
         e_name = ttk.Entry(form, textvariable=v_name, width=46)
         e_name.grid(row=0, column=1, sticky="we", padx=(8, 0), pady=4)
@@ -3432,11 +3817,6 @@ class BenchApp(tk.Tk):
             row=3, column=1, sticky="w", padx=(8, 0), pady=(4, 0))
         # 自动检测间隔（分钟）：只能输入数字，留空 = 不开启定时检测
         ttk.Label(form, text=_T("自动检测(分钟):")).grid(row=4, column=0, sticky="w", pady=4)
-
-        def _only_digits(new):
-            return new == "" or (str(new).isascii() and str(new).isdigit() and len(new) <= 4)
-
-        vcmd = (dlg.register(_only_digits), "%P")
         e_int = ttk.Entry(form, textvariable=v_int, width=8,
                           validate="key", validatecommand=vcmd)
         e_int.grid(row=4, column=1, sticky="w", padx=(8, 0), pady=4)
@@ -3449,35 +3829,218 @@ class BenchApp(tk.Tk):
         ttk.Button(form, text=_T("显示"), width=_btn_w(_T("显示"), 6),
                    command=toggle).grid(row=2, column=2, padx=(6, 0))
 
+        # ---------------- Tab2：sub2api 白名单 ----------------
+        v_s2a_on = tk.BooleanVar(value=bool(s2a.get("enabled", False)))
+        v_s2a_base = tk.StringVar(value=str(s2a.get("base") or ""))
+        v_s2a_group = tk.StringVar(value=str(s2a.get("group") or ""))
+        v_s2a_token = tk.StringVar(value=str(s2a.get("token") or ""))
+        v_s2a_auth = tk.StringVar(
+            value=("password" if str(s2a.get("auth_mode") or "") == "password" else "token"))
+        v_s2a_email = tk.StringVar(value=str(s2a.get("email") or ""))
+        v_s2a_pwd = tk.StringVar(value=str(s2a.get("password") or ""))
+        v_s2a_fail = tk.StringVar(value=str(s2a.get("fail_rounds") or S2A_DEFAULT_FAIL_ROUNDS))
+        v_s2a_pct = tk.StringVar(value=str(s2a.get("max_remove_pct") or S2A_DEFAULT_MAX_REMOVE_PCT))
+        v_s2a_auto = tk.BooleanVar(value=bool(s2a.get("auto_enable", True)))
+
+        tab2.columnconfigure(1, weight=1)
+        ttk.Checkbutton(tab2, text=_T("启用联动（定时检测完成后更新 sub2api 白名单）"),
+                        variable=v_s2a_on).grid(row=0, column=0, columnspan=3,
+                                                sticky="w", pady=(0, 8))
+        ttk.Label(tab2, text=_T("sub2api 地址:")).grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(tab2, textvariable=v_s2a_base, width=46).grid(
+            row=1, column=1, columnspan=2, sticky="we", padx=(8, 0), pady=4)
+        ttk.Label(tab2, text="Group ID:").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(tab2, textvariable=v_s2a_group, width=10).grid(
+            row=2, column=1, sticky="w", padx=(8, 0), pady=4)
+
+        ttk.Label(tab2, text=_T("认证方式:")).grid(row=3, column=0, sticky="w", pady=4)
+        row_auth = ttk.Frame(tab2)
+        row_auth.grid(row=3, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=4)
+        ttk.Radiobutton(row_auth, text="Admin Token", value="token",
+                        variable=v_s2a_auth,
+                        command=lambda: _sync_s2a_auth()).pack(side="left")
+        ttk.Radiobutton(row_auth, text=_T("账号密码自动登录（推荐，Token 过期自动重登）"),
+                        value="password", variable=v_s2a_auth,
+                        command=lambda: _sync_s2a_auth()).pack(side="left", padx=(12, 0))
+
+        ttk.Label(tab2, text="Admin Token:").grid(row=4, column=0, sticky="w", pady=4)
+        e_s2a_tok = ttk.Entry(tab2, textvariable=v_s2a_token, width=46, show="●")
+        e_s2a_tok.grid(row=4, column=1, sticky="we", padx=(8, 0), pady=4)
+
+        def toggle_s2a_tok():
+            e_s2a_tok.configure(show="" if e_s2a_tok.cget("show") else "●")
+
+        btn_s2a_tok_show = ttk.Button(tab2, text=_T("显示"), width=_btn_w(_T("显示"), 6),
+                                      command=toggle_s2a_tok)
+        btn_s2a_tok_show.grid(row=4, column=2, padx=(6, 0))
+
+        ttk.Label(tab2, text=_T("邮箱:")).grid(row=5, column=0, sticky="w", pady=4)
+        e_s2a_email = ttk.Entry(tab2, textvariable=v_s2a_email, width=46)
+        e_s2a_email.grid(row=5, column=1, columnspan=2, sticky="we", padx=(8, 0), pady=4)
+
+        ttk.Label(tab2, text=_T("密码:")).grid(row=6, column=0, sticky="w", pady=4)
+        e_s2a_pwd = ttk.Entry(tab2, textvariable=v_s2a_pwd, width=46, show="●")
+        e_s2a_pwd.grid(row=6, column=1, sticky="we", padx=(8, 0), pady=4)
+
+        def toggle_s2a_pwd():
+            e_s2a_pwd.configure(show="" if e_s2a_pwd.cget("show") else "●")
+
+        btn_s2a_pwd_show = ttk.Button(tab2, text=_T("显示"), width=_btn_w(_T("显示"), 6),
+                                      command=toggle_s2a_pwd)
+        btn_s2a_pwd_show.grid(row=6, column=2, padx=(6, 0))
+
+        row_test = ttk.Frame(tab2)
+        row_test.grid(row=7, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=(0, 4))
+        btn_s2a_test = ttk.Button(row_test, text=_T("测试登录"),
+                                  command=lambda: _test_s2a_login())
+        btn_s2a_test.pack(side="left")
+        ttk.Label(row_test, text=_T("密码保存在本机 config.json"),
+                  foreground="#666666").pack(side="left", padx=(10, 0))
+
+        ttk.Label(tab2, text=_T("连续失败轮数:")).grid(row=8, column=0, sticky="w", pady=4)
+        row_fail = ttk.Frame(tab2)
+        row_fail.grid(row=8, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=4)
+        ttk.Entry(row_fail, textvariable=v_s2a_fail, width=6,
+                  validate="key", validatecommand=vcmd).pack(side="left")
+        ttk.Label(row_fail, text=_T("达到该轮数才移出白名单（默认 3）"),
+                  foreground="#666666").pack(side="left", padx=(10, 0))
+
+        ttk.Label(tab2, text=_T("单轮最大移除比例(%):")).grid(row=9, column=0, sticky="w", pady=4)
+        row_pct = ttk.Frame(tab2)
+        row_pct.grid(row=9, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=4)
+        ttk.Entry(row_pct, textvariable=v_s2a_pct, width=6,
+                  validate="key", validatecommand=vcmd).pack(side="left")
+        ttk.Label(row_pct, text=_T("超过该比例则本轮不更新（默认 50）"),
+                  foreground="#666666").pack(side="left", padx=(10, 0))
+
+        ttk.Checkbutton(tab2, text=_T("自动开启 model_allowlist.enabled"),
+                        variable=v_s2a_auto).grid(row=10, column=0, columnspan=3,
+                                                  sticky="w", pady=(6, 0))
+        ttk.Label(tab2, text=_T("仅定时检测触发；手动「模型检测」不会更新。"),
+                  foreground="#666666").grid(row=11, column=0, columnspan=3,
+                                             sticky="w", pady=(6, 0))
+
+        def _sync_s2a_auth():
+            pw = (v_s2a_auth.get() == "password")
+            st_tok = "disabled" if pw else "normal"
+            st_pw = "normal" if pw else "disabled"
+            e_s2a_tok.configure(state=st_tok)
+            btn_s2a_tok_show.configure(state=st_tok)
+            e_s2a_email.configure(state=st_pw)
+            e_s2a_pwd.configure(state=st_pw)
+            btn_s2a_pwd_show.configure(state=st_pw)
+            btn_s2a_test.configure(state=st_pw)
+
+        def _test_s2a_login():
+            t_base = (v_s2a_base.get() or "").strip()
+            t_email = (v_s2a_email.get() or "").strip()
+            t_pwd = v_s2a_pwd.get() or ""
+            if not t_base or not t_email or not t_pwd:
+                warn(_T("请先填写 sub2api 地址、邮箱和密码"))
+                return
+            btn_s2a_test.configure(state="disabled")
+            box = {}
+
+            def work():
+                box["r"] = s2a_login(t_base, t_email, t_pwd)
+
+            def poll():
+                if "r" not in box:
+                    try:
+                        if dlg.winfo_exists():
+                            dlg.after(150, poll)
+                    except Exception:
+                        pass
+                    return
+                _tok, exp, user, err = box["r"]
+                try:
+                    if not dlg.winfo_exists():
+                        return
+                    btn_s2a_test.configure(
+                        state=("normal" if v_s2a_auth.get() == "password" else "disabled"))
+                    if err or not _tok:
+                        warn(_T("登录失败: %s") % (err or _T("未知错误")))
+                    else:
+                        ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(exp))
+                        role = (user or {}).get("role") or "admin"
+                        warn(_T("登录成功，账号角色: %s\nToken 有效期至: %s") % (role, ts))
+                except Exception:
+                    pass
+
+            threading.Thread(target=work, daemon=True, name="s2a-login-test").start()
+            poll()
+
+        _sync_s2a_auth()
+
+        def warn(msg):
+            _alert(dlg, _T("提示"), msg)
+            try:
+                dlg.grab_set()
+            except Exception:
+                pass
+
         def ok(*a):
             name = (v_name.get() or "").strip()
             base = (v_base.get() or "").strip()
             if not name:
-                _alert(dlg, _T("提示"), _T("请输入方案名称"))
-                try:
-                    dlg.grab_set()
-                except Exception:
-                    pass
+                warn(_T("请输入方案名称"))
                 return
             if not base:
-                _alert(dlg, _T("提示"), _T("请填写模型地址"))
-                try:
-                    dlg.grab_set()
-                except Exception:
-                    pass
+                warn(_T("请填写模型地址"))
                 return
             iv_s = (v_int.get() or "").strip()
             if iv_s and (not (iv_s.isascii() and iv_s.isdigit()) or int(iv_s) <= 0):
-                _alert(dlg, _T("提示"), _T("自动检测间隔必须是正整数分钟，留空则不开启"))
-                try:
-                    dlg.grab_set()
-                except Exception:
-                    pass
+                warn(_T("自动检测间隔必须是正整数分钟，留空则不开启"))
                 return
+            s2a_on = bool(v_s2a_on.get())
+            s2a_base = (v_s2a_base.get() or "").strip()
+            s2a_group = (v_s2a_group.get() or "").strip()
+            s2a_token = (v_s2a_token.get() or "").strip()
+            s2a_auth_mode = "password" if v_s2a_auth.get() == "password" else "token"
+            s2a_email = (v_s2a_email.get() or "").strip()
+            s2a_pwd = (v_s2a_pwd.get() or "").strip()
+            fail_s = (v_s2a_fail.get() or "").strip()
+            pct_s = (v_s2a_pct.get() or "").strip()
+            if s2a_on:
+                if not s2a_base:
+                    warn(_T("请填写 sub2api 地址"))
+                    return
+                if not (s2a_group.isascii() and s2a_group.isdigit() and int(s2a_group) > 0):
+                    warn(_T("Group ID 必须是正整数"))
+                    return
+                if s2a_auth_mode == "password":
+                    if not s2a_email:
+                        warn(_T("请填写 sub2api 登录邮箱"))
+                        return
+                    if "@" not in s2a_email:
+                        warn(_T("sub2api 登录邮箱格式不正确"))
+                        return
+                    if not s2a_pwd:
+                        warn(_T("请填写 sub2api 登录密码"))
+                        return
+                elif not s2a_token:
+                    warn(_T("请填写 sub2api Admin Token"))
+                    return
+                if not (fail_s.isascii() and fail_s.isdigit() and 1 <= int(fail_s) <= 20):
+                    warn(_T("连续失败轮数必须是 1~20 的整数"))
+                    return
+                if not (pct_s.isascii() and pct_s.isdigit() and 1 <= int(pct_s) <= 100):
+                    warn(_T("单轮最大移除比例必须是 1~100 的整数"))
+                    return
+            s2a_out = s2a_normalize_cfg({
+                "enabled": s2a_on, "base": s2a_base, "group": s2a_group,
+                "token": s2a_token,
+                "auth_mode": s2a_auth_mode,
+                "email": s2a_email,
+                "password": s2a_pwd,
+                "fail_rounds": int(fail_s) if fail_s.isascii() and fail_s.isdigit() else S2A_DEFAULT_FAIL_ROUNDS,
+                "max_remove_pct": int(pct_s) if pct_s.isascii() and pct_s.isdigit() else S2A_DEFAULT_MAX_REMOVE_PCT,
+                "auto_enable": bool(v_s2a_auto.get())})
             result["value"] = {"name": name, "base": base,
                                "key": (v_key.get() or "").strip(),
                                "auto_v1": bool(v_v1.get()),
-                               "interval": int(iv_s) if iv_s else 0}
+                               "interval": int(iv_s) if iv_s else 0,
+                               "s2a": s2a_out}
             try:
                 dlg.grab_release()
             except Exception:
@@ -3492,7 +4055,7 @@ class BenchApp(tk.Tk):
             dlg.destroy()
 
         bar = ttk.Frame(body)
-        bar.pack(fill="x", pady=(14, 0))
+        bar.pack(fill="x", pady=(12, 0))
         ttk.Button(bar, text=_T("取消"), width=_btn_w(_T("取消"), 8),
                    command=cancel).pack(side="right", padx=(8, 0))
         ttk.Button(bar, text=_T("确定"), width=_btn_w(_T("确定"), 8),
@@ -3611,11 +4174,14 @@ class BenchApp(tk.Tk):
             entry = {"name": name, "base": base,
                      "key": (self.v_key.get() or "").strip(),
                      "auto_v1": bool(self.v_auto_v1.get()),
-                     "interval": self._parse_interval(getattr(self, "auto_interval", 0))}
+                     "interval": self._parse_interval(getattr(self, "auto_interval", 0)),
+                     "s2a": s2a_default_cfg()}
             oldp = find(name)
             if oldp is not None:
                 if not confirm(_T("方案已存在: %s，是否覆盖？") % name):
                     return
+                # 覆盖保存只更新地址/Key/间隔，保留该方案已配置的 sub2api 白名单参数
+                entry["s2a"] = s2a_normalize_cfg(oldp.get("s2a"))
                 oldp.update(entry)
                 msg = _T("已覆盖方案: %s")
             else:
@@ -4267,8 +4833,12 @@ class BenchApp(tk.Tk):
             self._schedule_auto_probe()
 
     # ---------------- 模型检测（真实对话探测） ----------------
-    def on_probe(self):
-        """点击「模型检测」：对当前列表逐个真实调用一次最小对话请求。"""
+    def on_probe(self, auto=False):
+        """点击「模型检测」：对当前列表逐个真实调用一次最小对话请求。
+
+        auto=True 表示由定时检测链路触发（同步成功后自动探测）；只有这种轮次
+        完成后才会触发 sub2api 白名单联动。手动点击默认 auto=False，不联动。
+        """
         if self.running or getattr(self, "_probe_checking", False):
             return
         if not self.models:
@@ -4305,7 +4875,8 @@ class BenchApp(tk.Tk):
                     api_format=fmt, timeout=PROBE_TIMEOUT,
                     progress=lambda d, t: self._q.put(
                         ("probe_progress", {"gen": gen, "done": d, "total": t})))
-                self._q.put(("probe_done", {"gen": gen, "results": res}))
+                self._q.put(("probe_done", {"gen": gen, "results": res,
+                                            "models": models, "auto": bool(auto)}))
             except Exception as e:
                 msg = str(e).strip() or type(e).__name__
                 self._q.put(("probe_error", {"gen": gen, "error": msg}))
@@ -4349,6 +4920,14 @@ class BenchApp(tk.Tk):
                 self.btn_probe.configure(state="normal")
             except Exception:
                 pass
+            if payload.get("auto"):
+                try:
+                    self._start_whitelist_update(payload.get("models") or [])
+                except Exception as e:
+                    try:
+                        self.log(_T("sub2api 白名单更新启动失败: %s") % e)
+                    except Exception:
+                        pass
         elif kind == "probe_error":
             self._probe_checking = False
             msg = str(payload.get("error") or "").strip()
@@ -4363,6 +4942,176 @@ class BenchApp(tk.Tk):
                 self.log(_T("模型检测失败: %s") % msg)
             except Exception:
                 pass
+
+    # ---------------- sub2api 白名单联动（仅定时检测后触发） ----------------
+    def _s2a_active_profile(self):
+        name = getattr(self, "active_profile", "") or ""
+        for p in getattr(self, "profiles", []) or []:
+            if p.get("name") == name:
+                return p
+        return None
+
+    def _start_whitelist_update(self, model_order=None):
+        """定时检测完成后触发 sub2api 白名单联动（后台线程执行网络请求）。"""
+        prof = self._s2a_active_profile()
+        if prof is None:
+            return
+        cfg = s2a_normalize_cfg(prof.get("s2a"))
+        if not cfg.get("enabled"):
+            return
+        if not s2a_cfg_ready(cfg):
+            try:
+                self.log(_T("白名单更新跳过: sub2api 配置不完整（需要地址、Group ID，以及 Token 或 邮箱密码）"))
+            except Exception:
+                pass
+            return
+        if getattr(self, "_wl_busy", False):
+            try:
+                self.log(_T("白名单更新跳过: 上一轮更新仍在进行"))
+            except Exception:
+                pass
+            return
+        results = dict(self.probe_results or {})
+        if not results:
+            return
+        self._wl_busy = True
+        prof_name = str(prof.get("name") or "")
+        order = [str(m) for m in (model_order or [])]
+
+        def work():
+            try:
+                summary = self._run_whitelist_update(prof_name, cfg, results, order)
+            except Exception as e:
+                summary = {"status": "error", "profile": prof_name,
+                           "error": (str(e).strip() or type(e).__name__)}
+            try:
+                self._q.put(("whitelist", summary))
+            except Exception:
+                pass
+
+        try:
+            threading.Thread(target=work, daemon=True, name="wl-sync").start()
+        except Exception as e:
+            self._wl_busy = False
+            try:
+                self.log(_T("sub2api 白名单更新启动失败: %s") % e)
+            except Exception:
+                pass
+
+    def _run_whitelist_update(self, prof_name, cfg, results, model_order):
+        """后台线程：GET 分组 → 计算目标白名单 → 必要时 PUT model_allowlist。
+
+        返回结构化摘要，由主线程写日志/托盘提示；不在此线程碰 tkinter。
+        PUT 只提交 model_allowlist（sub2api 的 UpdateGroup 是部分更新，其它字段
+        缺省不改），因此不会覆盖分组里的其它配置。
+        """
+        url = s2a_group_url(cfg.get("base"), cfg.get("group"))
+        status, text, obj, auth_err = s2a_authed_request(cfg, url, "GET", timeout=20)
+        if auth_err:
+            return {"status": "error", "profile": prof_name, "error": auth_err}
+        if status != 200 or not isinstance(obj, dict) or obj.get("code") not in (0, None):
+            return {"status": "error", "profile": prof_name,
+                    "error": s2a_err_text(status, text,
+                                          obj if isinstance(obj, dict) else None)}
+        data = obj.get("data") if isinstance(obj.get("data"), dict) else obj
+        al = data.get("model_allowlist") if isinstance(data, dict) else None
+        if not isinstance(al, dict):
+            al = {}
+        current = []
+        for m in (al.get("models") or []):
+            m = str(m).strip()
+            if m and m not in current:
+                current.append(m)
+        cur_enabled = bool(al.get("enabled"))
+
+        state = s2a_load_state()
+        profs = state.setdefault("profiles", {})
+        pstate = profs.get(prof_name)
+        if not isinstance(pstate, dict):
+            pstate = {}
+        fail_rounds = int(cfg.get("fail_rounds") or S2A_DEFAULT_FAIL_ROUNDS)
+        fail_streak_in = pstate.get("fail_streak") if isinstance(pstate.get("fail_streak"), dict) else {}
+        desired, streak_out, added, removed = s2a_compute_round(
+            results, model_order, current, fail_streak_in, fail_rounds)
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        pstate["fail_streak"] = streak_out
+        pstate["last_run"] = now
+        profs[prof_name] = pstate
+        s2a_save_state(state)
+
+        max_pct = int(cfg.get("max_remove_pct") or S2A_DEFAULT_MAX_REMOVE_PCT)
+        skip = ""
+        if not desired:
+            skip = "no_available"
+        elif current and removed and (len(removed) * 100.0 / len(current)) > max_pct:
+            skip = "breaker"
+        if skip:
+            return {"status": "skipped", "reason": skip, "profile": prof_name,
+                    "removed": len(removed), "current": len(current),
+                    "available": len(desired), "max_pct": max_pct,
+                    "added": len(added), "total_models": len(results)}
+        if not added and not removed:
+            return {"status": "unchanged", "profile": prof_name,
+                    "total": len(desired)}
+
+        new_enabled = True if cfg.get("auto_enable") else cur_enabled
+        payload = {"model_allowlist": {"enabled": new_enabled, "models": desired}}
+        st2, text2, obj2, auth_err2 = s2a_authed_request(cfg, url, "PUT", payload, timeout=20)
+        status_obj = obj2 if isinstance(obj2, dict) else None
+        if auth_err2 or st2 != 200 or status_obj is None or status_obj.get("code") not in (0, None):
+            err = auth_err2 or s2a_err_text(st2, text2, status_obj)
+            pstate["last_error"] = err
+            profs[prof_name] = pstate
+            s2a_save_state(state)
+            return {"status": "error", "profile": prof_name, "error": err}
+        pstate["last_push"] = desired
+        pstate["last_push_at"] = now
+        pstate.pop("last_error", None)
+        profs[prof_name] = pstate
+        s2a_save_state(state)
+        return {"status": "updated", "profile": prof_name,
+                "added": added, "removed": removed,
+                "total": len(desired), "enabled": new_enabled}
+
+    def _handle_whitelist_msg(self, payload):
+        """主线程处理白名单联动结果：写日志 + 托盘提示。"""
+        self._wl_busy = False
+        if not isinstance(payload, dict):
+            return
+        st = payload.get("status")
+        name = payload.get("profile") or ""
+        try:
+            if st == "updated":
+                added = payload.get("added") or []
+                removed = payload.get("removed") or []
+                total = int(payload.get("total") or 0)
+                self.log(_T("sub2api 白名单已更新[%s]: 新增 %d 个，移除 %d 个，当前共 %d 个")
+                         % (name, len(added), len(removed), total))
+                if added:
+                    self.log(_T("新增白名单模型: %s") % ", ".join(added))
+                if removed:
+                    self.log(_T("移除白名单模型: %s") % ", ".join(removed))
+                self._notify_tray(_T("sub2api 白名单已更新"),
+                                  _T("新增 %d 个，移除 %d 个，共 %d 个")
+                                  % (len(added), len(removed), total))
+            elif st == "skipped":
+                if payload.get("reason") == "no_available":
+                    self.log(_T("白名单更新跳过: 本轮没有可用模型"))
+                else:
+                    rem = int(payload.get("removed") or 0)
+                    cur = max(1, int(payload.get("current") or 0))
+                    self.log(_T("白名单更新跳过: 预计移除 %d/%d（%d%%）超过熔断阈值 %d%%")
+                             % (rem, int(payload.get("current") or 0),
+                                int(round(rem * 100.0 / cur)),
+                                int(payload.get("max_pct") or 50)))
+            elif st == "unchanged":
+                pass
+            else:
+                err = str(payload.get("error") or "unknown error")
+                self.log(_T("sub2api 白名单更新失败: %s") % err)
+                self._notify_tray(_T("sub2api 白名单更新失败"), err)
+        except Exception:
+            pass
 
     # ---------------- 模型检测历史（持久化） ----------------
     def _probe_history_path(self):
@@ -5926,6 +6675,10 @@ class BenchApp(tk.Tk):
         if kind == "tray_quit":
             self.quit_from_tray()
             return
+        # sub2api 白名单联动结果（后台线程），不走 run_id 过滤
+        if kind == "whitelist":
+            self._handle_whitelist_msg(msg[1] if len(msg) > 1 else None)
+            return
         # 模型检测消息（后台线程 put 进来的进度/结果），不走 run_id 过滤
         if kind in ("probe_progress", "probe_done", "probe_error"):
             self._handle_probe_msg(kind, msg[1] if len(msg) > 1 else None)
@@ -6003,7 +6756,7 @@ class BenchApp(tk.Tk):
                         self.log(_T("自动检测: 已同步最新模型，开始检测"))
                     except Exception:
                         pass
-                    self.on_probe()
+                    self.on_probe(auto=True)
         elif kind == "rec":
             # 正常路径在 _drain_queue 里已批量处理，这里只是兜底
             rec = payload
